@@ -6,5 +6,5 @@ license.workspace = true
 description = "Lightweight desktop GUI for Flydigi Vader 4 Pro onboard memory"
 
 [dependencies]
-vader4-core = { path = "../vader4-core" }
+vader4-core = { path = "../vader4-core", features = ["images"] }
 eframe.workspace = true

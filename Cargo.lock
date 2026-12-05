@@ -3344,7 +3344,6 @@ name = "vader4-cli"
 version = "0.1.1"
 dependencies = [
  "clap",
- "image",
  "vader4-core",
 ]
 
@@ -3353,6 +3352,7 @@ name = "vader4-core"
 version = "0.1.1"
 dependencies = [
  "hidapi",
+ "image",
  "rusb",
  "serde",
  "serde_json",

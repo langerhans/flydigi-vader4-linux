@@ -1,20 +1,18 @@
-//! Turns image files into Apex 4 screen frames (160x80).
+//! Turns image files into Apex 4 screen frames (160x80). Enabled with the `images` feature.
 
 use std::path::Path;
 
-use clap::ValueEnum;
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, DynamicImage, ImageReader, RgbImage, RgbaImage};
-use vader4_core::protocol::screen::{
-    self, FRAME_BYTES, MAX_FRAMES, MAX_INTERVAL_MS, SCREEN_HEIGHT, SCREEN_WIDTH,
-};
-use vader4_core::{Error, Result};
+use super::screen::{self, FRAME_BYTES, MAX_FRAMES, MAX_INTERVAL_MS, SCREEN_HEIGHT, SCREEN_WIDTH};
+use crate::{Error, Result};
 
 /// How an image is fitted onto the 160x80 screen.
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Fit {
     /// Fill the screen, cropping the overflow (keeps aspect ratio)
+    #[default]
     Cover,
     /// Show the whole image with black bars (keeps aspect ratio)
     Contain,

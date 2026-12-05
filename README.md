@@ -108,8 +108,10 @@ vader4ctl slot 2
 vader4ctl global
 vader4ctl global --polling-rate 1000 --sleep 15 --stick-resolution 12
 
-# Launch interactive desktop GUI
+# Launch the desktop GUI (optionally open a profile or a screen image)
 vader4-gui
+vader4-gui my-profile.toml
+vader4-gui picture.gif
 ```
 
 ## Linux `udev` Setup

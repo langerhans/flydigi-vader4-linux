@@ -8,6 +8,8 @@ description = "Core profile schema, binary codec, and wired USB transport for Fl
 [features]
 default = ["usb"]
 usb = ["dep:hidapi", "dep:rusb"]
+# PNG/JPEG/GIF -> Apex 4 screen frames
+images = ["dep:image"]
 
 [dependencies]
 thiserror.workspace = true
@@ -15,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 hidapi = { workspace = true, optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rusb = { version = "0.9", optional = true }

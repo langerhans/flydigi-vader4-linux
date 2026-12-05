@@ -1,6 +1,8 @@
 pub mod codec;
 pub mod frame;
 pub mod screen;
+#[cfg(feature = "images")]
+pub mod screen_image;
 
 use serde::{Deserialize, Serialize};
 

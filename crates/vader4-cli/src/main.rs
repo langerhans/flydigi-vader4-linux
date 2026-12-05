@@ -2,9 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-mod screen;
-
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use vader4_core::protocol::screen_image as screen;
 use vader4_core::model::{ButtonAction, LiveTriggerEffect, PhysicalButton, Profile, TriggerSide};
 use vader4_core::profile::{diff_profiles, load_from_path, save_to_path};
 use vader4_core::protocol::codec::{ProfileCodec, Vader4Codec};
@@ -157,6 +156,27 @@ enum Commands {
     },
 }
 
+/// How an image is fitted onto the 160x80 screen.
+#[derive(Clone, Copy, ValueEnum)]
+enum FitArg {
+    /// Fill the screen, cropping the overflow (keeps aspect ratio)
+    Cover,
+    /// Show the whole image with black bars (keeps aspect ratio)
+    Contain,
+    /// Stretch to 160x80
+    Stretch,
+}
+
+impl From<FitArg> for screen::Fit {
+    fn from(f: FitArg) -> Self {
+        match f {
+            FitArg::Cover => Self::Cover,
+            FitArg::Contain => Self::Contain,
+            FitArg::Stretch => Self::Stretch,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ScreenAction {
     /// Upload a PNG/JPEG/GIF (fitted to 160x80, up to 35 frames) or a raw 25604-byte-frame .bin
@@ -169,7 +189,7 @@ enum ScreenAction {
         #[arg(long, value_name = "MS")]
         interval_ms: Option<u32>,
         #[arg(long, value_enum, default_value = "cover")]
-        fit: screen::Fit,
+        fit: FitArg,
         /// Also save what will be shown as a PNG (frames stacked vertically)
         #[arg(long, value_name = "PNG")]
         preview: Option<PathBuf>,
@@ -499,7 +519,7 @@ fn run(cli: Cli) -> Result<()> {
                     dry_run,
                 },
         } => {
-            let prepared = screen::prepare(&path, fit, interval_ms)?;
+            let prepared = screen::prepare(&path, fit.into(), interval_ms)?;
             for note in &prepared.notes {
                 eprintln!("note: {note}");
             }
