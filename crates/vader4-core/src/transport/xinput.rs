@@ -5,6 +5,7 @@ use super::{ControllerTransport, encode_global_setting_codes, reassemble_chunks}
 use crate::model::{ConnectionMode, DeviceInfo, Slot};
 use crate::protocol::frame::{self, xinput};
 use crate::protocol::{
+    Apex4Settings,
     CHUNK_DATA_LEN, GlobalSettings, NEW_LED_LEN, NEW_LED_PACKAGES, PID_XINPUT, RESPONSE_LEN,
     RawFlashBlob, V30_CONFIG_LEN, V30_PACKAGES, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN,
     V31_READ_PACKAGES, V31_WRITE_PACKAGES, VID_XINPUT, is_apex4_device_id, is_apex4_xinput_serial,
@@ -16,6 +17,10 @@ const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const TRANSFER_TIMEOUT: Duration = Duration::from_millis(3000);
 const CHUNK_ACK_TIMEOUT: Duration = Duration::from_millis(400);
+#[cfg(not(test))]
+const SETTING_WRITE_GAP: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const SETTING_WRITE_GAP: Duration = Duration::from_millis(0);
 #[cfg(not(test))]
 const CONFIG_TO_LED_SETTLE: Duration = Duration::from_millis(500);
 #[cfg(test)]
@@ -368,6 +373,176 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         )))
     }
 
+    fn upload_screen_frames(
+        &mut self,
+        frames: &[Vec<u8>],
+        interval_ms: u32,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
+        use crate::protocol::screen;
+        if !self.v30_layout {
+            return Err(Error::Transport(format!(
+                "screen upload is not supported on {}",
+                self.info.model
+            )));
+        }
+        let plan = screen::upload_plan(frames, interval_ms)?;
+        let total = plan.len();
+        for (done, (packet, expected)) in plan.iter().enumerate() {
+            // Space Station timeouts: start/finish 500 ms, data 1 s, end 30 s; 3 attempts each.
+            let timeout = match expected.cmd {
+                screen::CMD_DATA => Duration::from_millis(1000),
+                screen::CMD_END => Duration::from_secs(30),
+                _ => Duration::from_millis(500),
+            };
+            let mut acked = false;
+            for _attempt in 0..3 {
+                self.send_safe(packet)?;
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    let Some(report) = self.pipe.read_report(READ_TIMEOUT)? else {
+                        continue;
+                    };
+                    let Some(ack) = screen::parse_ack(&report) else {
+                        continue;
+                    };
+                    if ack.cmd != expected.cmd
+                        || (ack.cmd == screen::CMD_DATA && ack.offset != expected.offset)
+                    {
+                        continue;
+                    }
+                    if !ack.ok {
+                        return Err(Error::Transport(format!(
+                            "controller rejected screen upload step 0x{:02X} (offset {}) at packet {done}/{total}",
+                            ack.cmd, ack.offset
+                        )));
+                    }
+                    acked = true;
+                    break;
+                }
+                if acked {
+                    break;
+                }
+            }
+            // Apex 4 FW 6.8.3.7 ends the upload session on Finish without acknowledging it
+            // (every frame was already committed by its acknowledged End step).
+            if !acked && expected.cmd != screen::CMD_FINISH {
+                return Err(Error::Transport(format!(
+                    "no acknowledgement for screen upload step 0x{:02X} at packet {done}/{total}",
+                    expected.cmd
+                )));
+            }
+            progress(done + 1, total);
+        }
+        Ok(())
+    }
+
+    fn set_trigger_effect(
+        &mut self,
+        side: crate::model::TriggerSide,
+        effect: &crate::model::LiveTriggerEffect,
+    ) -> Result<()> {
+        if !self.v30_layout {
+            return Err(Error::Transport(format!(
+                "live trigger effects are not supported on {}",
+                self.info.model
+            )));
+        }
+        // Preview (apply = 0), like Space Station's adapter-game path: nothing is stored.
+        self.send_safe(&xinput::cmd_force_trigger(side, effect, false))
+    }
+
+    fn read_apex4_settings(&mut self) -> Result<Option<Apex4Settings>> {
+        if !self.v30_layout {
+            return Ok(None);
+        }
+        let mut sleep = None;
+        self.send_safe(&xinput::cmd_read_sleep_settings())?;
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(xinput::XInputResponse::SleepSettings {
+                sleep_timeout_min,
+                quick_switch_config,
+            }) = self.read_packet()?
+            {
+                sleep = Some((sleep_timeout_min, quick_switch_config));
+                break;
+            }
+        }
+        let Some((sleep_timeout_min, quick_switch_config)) = sleep else {
+            return Err(Error::Transport(
+                "timed out reading Apex 4 sleep settings (A5 30 04)".into(),
+            ));
+        };
+
+        let mut status_bar = None;
+        self.send_safe(&xinput::cmd_read_screen_settings())?;
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(xinput::XInputResponse::ScreenSettings {
+                status_bar_always_on,
+            }) = self.read_packet()?
+            {
+                status_bar = Some(status_bar_always_on);
+                break;
+            }
+        }
+        let Some(status_bar_always_on) = status_bar else {
+            return Err(Error::Transport(
+                "timed out reading Apex 4 screen settings (A5 30 02)".into(),
+            ));
+        };
+
+        Ok(Some(Apex4Settings {
+            sleep_timeout_min,
+            quick_switch_config,
+            status_bar_always_on,
+        }))
+    }
+
+    /// Writes only the settings that differ from the controller's current values, then reads
+    /// them back: the vendor setters have no acknowledgement.
+    fn write_apex4_settings(&mut self, settings: &Apex4Settings) -> Result<()> {
+        if !self.v30_layout {
+            return Err(Error::Transport(format!(
+                "Apex 4 settings are not supported on {}",
+                self.info.model
+            )));
+        }
+        settings.validate()?;
+        let current = self.read_apex4_settings()?.ok_or_else(|| {
+            Error::Transport("controller did not return Apex 4 settings".into())
+        })?;
+        let mut cmds = Vec::new();
+        if current.sleep_timeout_min != settings.sleep_timeout_min {
+            cmds.push(xinput::cmd_set_sleep_time(settings.sleep_timeout_min));
+        }
+        if current.quick_switch_config != settings.quick_switch_config {
+            cmds.push(xinput::cmd_set_quick_switch(settings.quick_switch_config));
+        }
+        if current.status_bar_always_on != settings.status_bar_always_on {
+            cmds.push(xinput::cmd_set_status_bar_always_on(
+                settings.status_bar_always_on,
+            ));
+        }
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        for cmd in cmds {
+            self.send_safe(&cmd)?;
+            std::thread::sleep(SETTING_WRITE_GAP);
+        }
+        let after = self.read_apex4_settings()?.ok_or_else(|| {
+            Error::Transport("controller did not return Apex 4 settings".into())
+        })?;
+        if after != *settings {
+            return Err(Error::Transport(format!(
+                "controller did not apply all settings: wanted {settings:?}, read back {after:?}"
+            )));
+        }
+        Ok(())
+    }
+
     fn read_global_settings(&mut self) -> Result<Option<GlobalSettings>> {
         if self.v30_layout {
             // Apex 4 does not answer the XInput `80, 7` FuncSetConfig query.
@@ -548,6 +723,8 @@ mod tests {
         rx_queue: VecDeque<[u8; RESPONSE_LEN]>,
         device_id: u8,
         config_packages: usize,
+        /// Apex 4 settings state: (sleep minutes, quick-switch, status bar raw byte)
+        apex_settings: (u8, u8, u8),
     }
 
     impl MockXInputPipe {
@@ -557,6 +734,7 @@ mod tests {
                 rx_queue: VecDeque::new(),
                 device_id: DEVICE_ID_VADER4,
                 config_packages: V31_READ_PACKAGES,
+                apex_settings: (15, 0, 0),
             }
         }
 
@@ -605,6 +783,17 @@ mod tests {
                 36 => self.push_resp(36, &[cmd[13].saturating_add(1)]),
                 42 => self.push_resp(42, &[]),
                 41 => self.push_resp(41, &[cmd[13].saturating_add(1)]),
+                48 if self.device_id == DEVICE_ID_APEX4 => match cmd[2] {
+                    4 => {
+                        let (sleep, quick, _) = self.apex_settings;
+                        self.push_resp(48, &[4, sleep, quick]);
+                    }
+                    2 => self.push_resp(48, &[2, self.apex_settings.2]),
+                    5 => self.apex_settings.0 = cmd[3],
+                    3 => self.apex_settings.2 = cmd[3],
+                    _ => {}
+                },
+                162 if self.device_id == DEVICE_ID_APEX4 => self.apex_settings.1 = cmd[2],
                 80 => match cmd[2] {
                     2 => self.push_resp(80, &[2, 0x00, 0x2A, cmd[3]]),
                     3 => self.push_resp(80, &[3, 1]),
@@ -719,5 +908,52 @@ mod tests {
 
         assert_eq!(session.read_global_settings().expect("read"), None);
         assert!(session.pipe.tx_log.iter().all(|p| !(p[1] == 80 && p[2] == 7)));
+    }
+
+    #[test]
+    fn apex4_settings_read_write_and_verify() {
+        let mut session = XInputSession::new(MockXInputPipe::apex4(), Some("Flydigi APEX 4".into()));
+        let current = session.read_apex4_settings().expect("read").expect("Some");
+        assert_eq!(
+            current,
+            Apex4Settings {
+                sleep_timeout_min: 15,
+                quick_switch_config: false,
+                status_bar_always_on: true,
+            }
+        );
+
+        let wanted = Apex4Settings {
+            sleep_timeout_min: 60,
+            quick_switch_config: true,
+            status_bar_always_on: false,
+        };
+        session.write_apex4_settings(&wanted).expect("write");
+        assert_eq!(session.read_apex4_settings().expect("read"), Some(wanted));
+        let log = &session.pipe.tx_log;
+        assert!(log.iter().any(|p| p[1..4] == [48, 5, 60]), "sleep A5 30 05 3C");
+        assert!(log.iter().any(|p| p[1..3] == [162, 1]), "quick-switch A5 A2 01");
+        assert!(log.iter().any(|p| p[1..4] == [48, 3, 1]), "status bar off A5 30 03 01");
+
+        // Unsupported sleep values are rejected before anything is sent.
+        let sent = session.pipe.tx_log.len();
+        let bad = Apex4Settings {
+            sleep_timeout_min: 30,
+            ..wanted
+        };
+        assert!(session.write_apex4_settings(&bad).is_err());
+        assert_eq!(session.pipe.tx_log.len(), sent);
+    }
+
+    #[test]
+    fn vader4_has_no_apex4_settings() {
+        let mut session = XInputSession::new(MockXInputPipe::new(), Some("FLYDIGI_VADER4".into()));
+        assert_eq!(session.read_apex4_settings().expect("read"), None);
+        let any = Apex4Settings {
+            sleep_timeout_min: 15,
+            quick_switch_config: false,
+            status_bar_always_on: true,
+        };
+        assert!(session.write_apex4_settings(&any).is_err());
     }
 }

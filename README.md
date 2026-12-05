@@ -2,7 +2,7 @@
 
 A Linux-first, cross-platform Flydigi Vader 4 Pro onboard memory configurator (`vader4ctl` CLI + `vader4-gui`) for **wired USB** connections (XInput & DInput).
 
-> **Flydigi Apex 4:** Also supported in **wired XInput mode** (USB serial `Flydigi APEX 4`, `DeviceId 84`). The Apex 4 uses a shorter `790`-byte (V3.0) profile layout, which `vader4ctl` detects automatically. Global settings (`vader4ctl global`) are not available on the Apex 4, and wired DInput mode is not yet mapped for it.
+> **Flydigi Apex 4:** Also supported in **wired XInput mode** (USB serial `Flydigi APEX 4`, `DeviceId 84`). The Apex 4 uses a shorter `790`-byte (V3.0) profile layout, which `vader4ctl` detects automatically. `vader4ctl global` shows and changes the Apex 4's own settings: sleep timer (`--sleep 0|1|5|15|60|180`, 0 = never), quick profile switching (`--quick-switch true|false`) and the screen status bar (`--status-bar true|false`). `vader4ctl trigger <left|right|both> <off|race|sniper|recoil|lock|vibration> [...]` applies a force-trigger effect live without saving it (`vader4ctl trigger reset` restores the profile's own trigger settings). `vader4ctl screen upload <png|jpg|gif|bin>` puts a custom image or animation (160x80, up to 35 frames) on the controller's screen; add `--preview out.png --dry-run` to check it first. Wired DInput mode is not yet mapped for it.
 
 Unlike host-side remappers (`input-remapper`, Steam Input), `vader4ctl` reads and writes the Vader 4 Pro's **4 onboard flash profiles** directly so button mappings, stick/trigger tuning, hardware macros, gyro-to-stick, RGB lighting, rumble strength, and global settings run directly on the controller across Linux machines without any background daemon.
 

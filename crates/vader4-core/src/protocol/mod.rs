@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod frame;
+pub mod screen;
 
 use serde::{Deserialize, Serialize};
 
@@ -174,6 +175,34 @@ impl RawFlashBlob {
                 "invalid raw slot archive size {other}; expected 790, 830, 840, 1290, 1330, or 1340 bytes"
             ))),
         }
+    }
+}
+
+/// Sleep timeouts (minutes) offered by Flydigi Space Station; `0` = never sleep.
+pub const APEX4_SLEEP_OPTIONS_MIN: [u8; 6] = [0, 1, 5, 15, 60, 180];
+
+/// Apex 4 controller-wide settings. The Apex 4 does not answer the Vader 4 `FuncSetConfig`
+/// query; Space Station reads these with `A5 30 04` (sleep, quick-switch) and `A5 30 02`
+/// (screen) and writes them with `A5 30 05`, `A5 A2` and `A5 30 03`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Apex4Settings {
+    /// Auto-sleep timeout in minutes (`0` = never). One of [`APEX4_SLEEP_OPTIONS_MIN`].
+    pub sleep_timeout_min: u8,
+    /// Switch onboard profiles with a button combo on the controller.
+    pub quick_switch_config: bool,
+    /// Keep the screen's status bar always visible.
+    pub status_bar_always_on: bool,
+}
+
+impl Apex4Settings {
+    pub fn validate(&self) -> Result<()> {
+        if !APEX4_SLEEP_OPTIONS_MIN.contains(&self.sleep_timeout_min) {
+            return Err(Error::Validation(format!(
+                "sleep timeout {} min is not supported; choose one of {:?} (0 = never)",
+                self.sleep_timeout_min, APEX4_SLEEP_OPTIONS_MIN
+            )));
+        }
+        Ok(())
     }
 }
 

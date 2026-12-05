@@ -9,7 +9,7 @@ use vader4_core::model::{
 };
 use vader4_core::profile::{load_from_path, save_to_path};
 use vader4_core::protocol::codec::{ProfileCodec, Vader4Codec};
-use vader4_core::protocol::{GlobalSettings, RawFlashBlob};
+use vader4_core::protocol::{APEX4_SLEEP_OPTIONS_MIN, Apex4Settings, GlobalSettings, RawFlashBlob};
 use vader4_core::transport::usb::WiredUsbTransport;
 use vader4_core::transport::{ControllerTransport, MockTransport};
 
@@ -94,6 +94,7 @@ struct Vader4App {
     transport: Option<Box<dyn ControllerTransport>>,
     is_mock: bool,
     global_settings: Option<GlobalSettings>,
+    apex_settings: Option<Apex4Settings>,
     cached_base: Option<RawFlashBlob>,
 }
 
@@ -110,6 +111,7 @@ impl Default for Vader4App {
             transport: None,
             is_mock: false,
             global_settings: None,
+            apex_settings: None,
             cached_base: None,
         };
         app.connect_usb_or_mock();
@@ -121,6 +123,7 @@ impl Vader4App {
     fn attach_usb_device(&mut self, mut dev: WiredUsbTransport) {
         let info = dev.device_info();
         self.global_settings = dev.read_global_settings().ok().flatten();
+        self.apex_settings = dev.read_apex4_settings().ok().flatten();
         self.connection_label = match &info {
             Ok(i) => {
                 self.target_slot = i.active_slot;
@@ -160,6 +163,7 @@ impl Vader4App {
             }
         }
         self.global_settings = mock.read_global_settings().ok().flatten();
+        self.apex_settings = None;
         self.connection_label = "Mock Controller (In-Memory Simulation)".to_string();
         self.transport = Some(Box::new(mock));
         self.is_mock = true;
@@ -450,6 +454,10 @@ impl Vader4App {
         );
 
         ui.separator();
+        if self.apex_settings.is_some() {
+            self.render_apex4_settings(ui);
+            return;
+        }
         ui.heading("Controller Global Settings (`FuncSetConfig`)");
         if let Some(gs) = &mut self.global_settings {
             ui.horizontal(|ui| {
@@ -501,6 +509,62 @@ impl Vader4App {
             }
         } else {
             ui.label("Global settings unavailable (reconnect controller to query `0x50`).");
+        }
+    }
+
+    /// Apex 4 controller-wide settings (sleep, quick-switch, screen status bar).
+    fn render_apex4_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Apex 4 Controller Settings");
+        let Some(settings) = self.apex_settings.as_mut() else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Sleep after:");
+            for min in APEX4_SLEEP_OPTIONS_MIN {
+                let label = match min {
+                    0 => "Never".to_string(),
+                    60 => "1 h".to_string(),
+                    180 => "3 h".to_string(),
+                    m => format!("{m} min"),
+                };
+                ui.selectable_value(&mut settings.sleep_timeout_min, min, label);
+            }
+        });
+        ui.checkbox(
+            &mut settings.quick_switch_config,
+            "Quick-switch profiles with a button combo",
+        );
+        ui.checkbox(
+            &mut settings.status_bar_always_on,
+            "Screen status bar always on",
+        );
+
+        let mut read_clicked = false;
+        let mut write_clicked = false;
+        ui.horizontal(|ui| {
+            read_clicked = ui.button("Refresh Settings").clicked();
+            write_clicked = ui.button("Write Settings").clicked();
+        });
+        if read_clicked {
+            if let Some(t) = self.transport.as_mut() {
+                match t.read_apex4_settings() {
+                    Ok(Some(fresh)) => {
+                        self.apex_settings = Some(fresh);
+                        self.status = "Refreshed Apex 4 settings".into();
+                    }
+                    Ok(None) => self.status = "Controller returned no Apex 4 settings".into(),
+                    Err(e) => self.status = format!("Settings read failed: {e}"),
+                }
+            }
+        }
+        if write_clicked {
+            let wanted = self.apex_settings;
+            if let (Some(t), Some(cfg)) = (self.transport.as_mut(), wanted) {
+                match t.write_apex4_settings(&cfg) {
+                    Ok(()) => self.status = "Wrote Apex 4 settings (verified by read-back)".into(),
+                    Err(e) => self.status = format!("Settings write failed: {e}"),
+                }
+            }
         }
     }
 

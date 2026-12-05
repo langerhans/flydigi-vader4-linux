@@ -91,6 +91,15 @@ pub mod xinput {
         FuncSettings {
             raw: [u8; 10],
         },
+        /// Apex 4 `A5 30 04` reply: sleep timeout `[17]`, quick-switch `[18] == 1`.
+        SleepSettings {
+            sleep_timeout_min: u8,
+            quick_switch_config: bool,
+        },
+        /// Apex 4 `A5 30 02` reply: status bar always-on when `[17] == 0`.
+        ScreenSettings {
+            status_bar_always_on: bool,
+        },
         ReadRandomAck {
             rand_id: u16,
             slot_idx: u8,
@@ -196,6 +205,38 @@ pub mod xinput {
         build_cmd(48, &[5, minutes])
     }
 
+    /// Apex 4: live force-trigger effect (`ForceTriggerControllerCommandXInput`):
+    /// `A5 30 06 <apply> <side> <mode> <params...>`; `apply = 0` is Space Station's preview.
+    pub fn cmd_force_trigger(
+        side: crate::model::TriggerSide,
+        effect: &crate::model::LiveTriggerEffect,
+        apply: bool,
+    ) -> [u8; XINPUT_CMD_LEN] {
+        let mut args = vec![6, u8::from(apply)];
+        args.extend(effect.params(side));
+        build_cmd(48, &args)
+    }
+
+    /// Apex 4: read sleep timeout + quick-switch (`ReadAutoSleepPeriodCommandXInput`).
+    pub fn cmd_read_sleep_settings() -> [u8; XINPUT_CMD_LEN] {
+        build_cmd(48, &[4])
+    }
+
+    /// Apex 4: read screen settings (`ReadScreenSettingCommandXInput`).
+    pub fn cmd_read_screen_settings() -> [u8; XINPUT_CMD_LEN] {
+        build_cmd(48, &[2])
+    }
+
+    /// Apex 4: enable/disable quick profile switching (`EnableQuickSwitchConfigCommandXInput`).
+    pub fn cmd_set_quick_switch(enable: bool) -> [u8; XINPUT_CMD_LEN] {
+        build_cmd(162, &[u8::from(enable)])
+    }
+
+    /// Apex 4: status bar always on (`EnableScreenStatusBarAlwaysOnCommandXInput`, inverted).
+    pub fn cmd_set_status_bar_always_on(enable: bool) -> [u8; XINPUT_CMD_LEN] {
+        build_cmd(48, &[3, u8::from(!enable)])
+    }
+
     pub fn cmd_open_key_map() -> [u8; XINPUT_CMD_LEN] {
         build_cmd(24, &[2])
     }
@@ -242,6 +283,16 @@ pub mod xinput {
                     data,
                 })
             }
+            48 => match buf[16] {
+                4 => Some(XInputResponse::SleepSettings {
+                    sleep_timeout_min: buf[17],
+                    quick_switch_config: buf[18] == 1,
+                }),
+                2 => Some(XInputResponse::ScreenSettings {
+                    status_bar_always_on: buf[17] == 0,
+                }),
+                _ => None,
+            },
             35 | 37 => Some(XInputResponse::StartWriteConfigAck),
             36 => Some(XInputResponse::WriteConfigChunkAck { pkg_idx: buf[16] }),
             40 | 42 => Some(XInputResponse::StartWriteLedAck),
@@ -511,6 +562,84 @@ mod tests {
     fn additive_checksum_wraps_mod_256() {
         assert_eq!(additive_checksum(&[0xA5, 0x50, 0x05, 0x02]), 0xFC);
         assert_eq!(additive_checksum(&[0xFF, 0x02]), 0x01);
+    }
+
+    #[test]
+    fn live_force_trigger_commands_match_vendor_layout() {
+        use crate::model::{LiveTriggerEffect as E, TriggerSide};
+        let head = |c: [u8; 15]| c[..11].to_vec();
+        // A5 30 06 <apply=0 preview> <side> <mode> <params...>
+        assert_eq!(
+            head(xinput::cmd_force_trigger(TriggerSide::Left, &E::Off, false)),
+            vec![0xA5, 0x30, 6, 0, 1, 0, 0, 0, 0, 0, 0]
+        );
+        let race = E::Race { stroke: 40, resistance: 0, match_stroke: true };
+        assert_eq!(
+            head(xinput::cmd_force_trigger(TriggerSide::Right, &race, false)),
+            vec![0xA5, 0x30, 6, 0, 2, 1, 40, 1, 1, 0, 0],
+            "resistance is raised to 1"
+        );
+        let sniper = E::Sniper { stroke: 0, pressure: 1, strength: 50, frequency: 15, match_stroke: false };
+        assert_eq!(
+            head(xinput::cmd_force_trigger(TriggerSide::Left, &sniper, false)),
+            vec![0xA5, 0x30, 6, 0, 1, 2, 0, 1, 50, 15, 0]
+        );
+        let recoil = E::Recoil { stroke: 50, recoil_stroke: 30, strength: 9, match_stroke: true };
+        assert_eq!(
+            head(xinput::cmd_force_trigger(TriggerSide::Left, &recoil, false)),
+            vec![0xA5, 0x30, 6, 0, 1, 3, 50, 30, 9, 0, 1]
+        );
+        let lock = E::Lock { stroke: 60, strength: 0, match_stroke: false };
+        assert_eq!(
+            head(xinput::cmd_force_trigger(TriggerSide::Left, &lock, false)),
+            vec![0xA5, 0x30, 6, 0, 1, 4, 60, 0, 0, 0, 0]
+        );
+        let vib = E::Vibration { stroke: 0, pressure: 0, strength: 0, frequency: 0, match_stroke: false };
+        assert_eq!(
+            head(xinput::cmd_force_trigger(TriggerSide::Right, &vib, true)),
+            vec![0xA5, 0x30, 6, 1, 2, 5, 0, 1, 1, 1, 0]
+        );
+        validate_safe_command(&xinput::cmd_force_trigger(TriggerSide::Left, &race, false))
+            .expect("not firewalled");
+    }
+
+    #[test]
+    fn apex4_setting_commands_and_replies() {
+        assert_eq!(&xinput::cmd_read_sleep_settings()[..3], &[0xA5, 0x30, 0x04]);
+        assert_eq!(&xinput::cmd_read_screen_settings()[..3], &[0xA5, 0x30, 0x02]);
+        assert_eq!(&xinput::cmd_set_sleep_time(180)[..4], &[0xA5, 0x30, 0x05, 180]);
+        assert_eq!(&xinput::cmd_set_quick_switch(true)[..3], &[0xA5, 0xA2, 1]);
+        assert_eq!(&xinput::cmd_set_quick_switch(false)[..3], &[0xA5, 0xA2, 0]);
+        // Status bar flag is inverted on the wire: 0 = always on.
+        assert_eq!(&xinput::cmd_set_status_bar_always_on(true)[..4], &[0xA5, 0x30, 0x03, 0]);
+        assert_eq!(&xinput::cmd_set_status_bar_always_on(false)[..4], &[0xA5, 0x30, 0x03, 1]);
+        for cmd in [
+            xinput::cmd_read_sleep_settings(),
+            xinput::cmd_set_quick_switch(true),
+            xinput::cmd_set_status_bar_always_on(true),
+        ] {
+            assert_eq!(cmd[14], (cmd[..14].iter().map(|&b| u32::from(b)).sum::<u32>() & 0xFF) as u8);
+            validate_safe_command(&cmd).expect("not firewalled");
+        }
+
+        // Live Apex 4 replies (FW 6.8.3.7)
+        let mut sleep = [0u8; RESPONSE_LEN];
+        sleep[14..19].copy_from_slice(&[0xA5, 0x30, 0x04, 0x0F, 0x00]);
+        assert_eq!(
+            xinput::parse_response(&sleep),
+            Some(xinput::XInputResponse::SleepSettings {
+                sleep_timeout_min: 15,
+                quick_switch_config: false,
+            })
+        );
+        let mut screen = [0u8; RESPONSE_LEN];
+        screen[14..18].copy_from_slice(&[0xA5, 0x30, 0x02, 0x00]);
+        assert_eq!(
+            xinput::parse_response(&screen),
+            Some(xinput::XInputResponse::ScreenSettings {
+                status_bar_always_on: true,
+            })
+        );
     }
 
     #[test]

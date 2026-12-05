@@ -9,6 +9,7 @@ use super::{ControllerTransport, encode_global_setting_codes, reassemble_chunks}
 use crate::model::{ConnectionMode, DeviceInfo, Slot};
 use crate::protocol::frame::{self, dinput};
 use crate::protocol::{
+    Apex4Settings,
     CHUNK_DATA_LEN, DINPUT_VENDOR_INTERFACE_INDEX, GlobalSettings, NEW_LED_LEN, NEW_LED_PACKAGES,
     PID_XINPUT, RESPONSE_LEN, RawFlashBlob, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN,
     V31_READ_PACKAGES, V31_WRITE_PACKAGES, VID_XINPUT, is_dinput_vid_pid, is_vader4_device_id,
@@ -138,6 +139,46 @@ impl ControllerTransport for WiredUsbTransport {
             WiredUsbBackend::DInput(t) => t.write_global_settings(settings),
             #[cfg(target_os = "linux")]
             WiredUsbBackend::XInput(t) => t.write_global_settings(settings),
+        }
+    }
+    fn set_trigger_effect(
+        &mut self,
+        side: crate::model::TriggerSide,
+        effect: &crate::model::LiveTriggerEffect,
+    ) -> Result<()> {
+        match &mut self.backend {
+            WiredUsbBackend::DInput(t) => t.set_trigger_effect(side, effect),
+            #[cfg(target_os = "linux")]
+            WiredUsbBackend::XInput(t) => t.set_trigger_effect(side, effect),
+        }
+    }
+
+    fn upload_screen_frames(
+        &mut self,
+        frames: &[Vec<u8>],
+        interval_ms: u32,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
+        match &mut self.backend {
+            WiredUsbBackend::DInput(t) => t.upload_screen_frames(frames, interval_ms, progress),
+            #[cfg(target_os = "linux")]
+            WiredUsbBackend::XInput(t) => t.upload_screen_frames(frames, interval_ms, progress),
+        }
+    }
+
+    fn read_apex4_settings(&mut self) -> Result<Option<Apex4Settings>> {
+        match &mut self.backend {
+            WiredUsbBackend::DInput(t) => t.read_apex4_settings(),
+            #[cfg(target_os = "linux")]
+            WiredUsbBackend::XInput(t) => t.read_apex4_settings(),
+        }
+    }
+
+    fn write_apex4_settings(&mut self, settings: &Apex4Settings) -> Result<()> {
+        match &mut self.backend {
+            WiredUsbBackend::DInput(t) => t.write_apex4_settings(settings),
+            #[cfg(target_os = "linux")]
+            WiredUsbBackend::XInput(t) => t.write_apex4_settings(settings),
         }
     }
 }

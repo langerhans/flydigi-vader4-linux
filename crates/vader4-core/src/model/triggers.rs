@@ -105,3 +105,118 @@ impl TriggersConfig {
         Ok(())
     }
 }
+
+/// Which trigger a live effect targets (`ForceTriggerConfig*.side`: left = 1, right = 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerSide {
+    Left,
+    Right,
+}
+
+impl TriggerSide {
+    pub fn wire(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+        }
+    }
+}
+
+/// A force-trigger effect applied live (not stored in a profile), as sent by Flydigi Space
+/// Station's `ForceTriggerControllerCommandXInput` (`A5 30 06`). Values are raw bytes; the
+/// vendor app raises resistance / pressure / strength / frequency to at least 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum LiveTriggerEffect {
+    Off,
+    Race {
+        stroke: u8,
+        resistance: u8,
+        match_stroke: bool,
+    },
+    Sniper {
+        stroke: u8,
+        pressure: u8,
+        strength: u8,
+        frequency: u8,
+        match_stroke: bool,
+    },
+    Recoil {
+        stroke: u8,
+        recoil_stroke: u8,
+        strength: u8,
+        match_stroke: bool,
+    },
+    Lock {
+        stroke: u8,
+        strength: u8,
+        match_stroke: bool,
+    },
+    Vibration {
+        stroke: u8,
+        pressure: u8,
+        strength: u8,
+        frequency: u8,
+        match_stroke: bool,
+    },
+}
+
+impl LiveTriggerEffect {
+    /// Parameter bytes after the apply flag: `[side, mode, ...]`
+    /// (`ForceTriggerConfig*.CreateParams`).
+    pub fn params(&self, side: TriggerSide) -> Vec<u8> {
+        let s = side.wire();
+        let min1 = |v: u8| v.max(1);
+        let m = u8::from;
+        match *self {
+            Self::Off => vec![s, 0],
+            Self::Race {
+                stroke,
+                resistance,
+                match_stroke,
+            } => vec![s, 1, stroke, min1(resistance), m(match_stroke)],
+            Self::Sniper {
+                stroke,
+                pressure,
+                strength,
+                frequency,
+                match_stroke,
+            } => vec![
+                s,
+                2,
+                stroke,
+                min1(pressure),
+                min1(strength),
+                min1(frequency),
+                m(match_stroke),
+            ],
+            Self::Recoil {
+                stroke,
+                recoil_stroke,
+                strength,
+                match_stroke,
+            } => vec![s, 3, stroke, recoil_stroke, min1(strength), 0, m(match_stroke)],
+            Self::Lock {
+                stroke,
+                strength,
+                match_stroke,
+            } => vec![s, 4, stroke, strength, m(match_stroke)],
+            Self::Vibration {
+                stroke,
+                pressure,
+                strength,
+                frequency,
+                match_stroke,
+            } => vec![
+                s,
+                5,
+                stroke,
+                min1(pressure),
+                min1(strength),
+                min1(frequency),
+                m(match_stroke),
+            ],
+        }
+    }
+}

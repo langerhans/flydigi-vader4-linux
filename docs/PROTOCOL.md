@@ -356,7 +356,13 @@ Verified read-only over wired XInput on Linux:
 | `GamePadInfo` (`A5 10`) | Same framing; `[16] = 84`, `[24] CpuType = 2`, `[26]` motion = `2` |
 | Config read (`A5 21 <cfgId>`) | **`79`** packages (`0..=78`) = **`790` bytes** |
 | NewLED read (`A5 26 <cfgId>`) | `50` packages = `500` bytes, same layout as §5 |
-| `FuncSetConfig` read (`A5 50 07`) | **No response** — global settings are not read or written for Apex 4 |
+| `FuncSetConfig` read (`A5 50 07`) | **No response.** Apex 4 settings use the commands below |
+| Read sleep + quick-switch (`A5 30 04`) | Reply `[15]=0x30 [16]=04`: `[17]` sleep minutes, `[18]==1` quick-switch on |
+| Read screen settings (`A5 30 02`) | Reply `[15]=0x30 [16]=02`: `[17]==0` status bar always on |
+| Set sleep (`A5 30 05 <min>`) | Space Station offers `0` (never), `1`, `5`, `15`, `60`, `180`; no ack, verify by re-reading |
+| Set quick-switch (`A5 A2 <0/1>`) | No ack. Does not change the active slot (verified) |
+| Set status bar (`A5 30 03 <0/1>`) | **Inverted**: `0` = always on, `1` = auto-hide. No ack |
+| Live force trigger (`A5 30 06 <apply> <side> <mode> <params…>`) | `ForceTriggerControllerCommandXInput`; side `1` L / `2` R; `apply = 0` (preview). Params: Off `[]`, Race `[stroke, resistance≥1, match]`, Sniper `[stroke, pressure≥1, strength≥1, freq≥1, match]`, Recoil `[stroke, recoilStroke, strength≥1, 0, match]`, Lock `[stroke, strength, match]`, Vibration like Sniper. Verified: the effect is written into the **working copy** of the active slot's force-trigger block (same layout as §4.2) and is discarded when a slot is (re-)selected with `A5 50 05`; flash is not changed |
 | `ReadAllConfigRandomIds` (`A5 50 04`) | Responds, all `0xFF` |
 
 Config layout: bytes `0..790` match the V3.1 table in §4 field-for-field (key mapping, stick/trigger
@@ -389,3 +395,21 @@ LED handling (from Flydigi Space Station 4.2.0.9, `Flydigi.ControllerSdk.dll` /
   Apex 4: lights fully off. Units beyond `RgbNum` are never written by Space Station.
 - On (static) also uses LoopEnd `0`.
 
+### 7.1 Apex 4 Screen Image Upload (verified on hardware)
+
+From `UploadPicCommandK2Factory` and the `UploadPic2K2*CommandXInput` classes; implemented in
+`vader4-core/src/protocol/screen.rs`.
+
+- **Frame:** 25 604 bytes = LVGL v8 header `04 80 02 0A` (true colour, 160×80) + 160×80 RGB565,
+  **high byte first**, row-major. Up to 35 frames. Factory animation:
+  `Configs/Controller/k2/default/default_screen_image_84.bin` (35 frames, the "APEX" logo).
+- **Per frame `i` of `n`:** Start `A5 D0 09 01 <n>1> <n> <i> <interval_ms/100> 64 04 <sum[1..10)>`,
+  then 985 × Data `A5 D1 <offHi> <offLo> <26 bytes, last zero-padded> <sum[1..30)>` (31-byte OUT
+  packets), then End `A5 D2 07 01 <i> 64 04 00 <sum[1..8)>` (commits the frame; vendor timeout 30 s).
+- **Once:** Finish `A5 D3 07 01 <n> 64 04 00 <sum[1..8)>`. FW 6.8.3.7 does **not** acknowledge
+  Finish; it leaves upload mode and resumes normal input reports.
+- **Acks:** `report[14..] = 5A A5 <cmd> <len> <status> [offHi offLo] <sum>`; `status == 0` is
+  success; data acks echo the offset. The controller repeats its latest reply continuously, so
+  match by command and offset.
+- The uploaded image is shown in wireless (dongle) mode; over wired XInput on Linux the screen
+  stays on its "XInput connecting" page.

@@ -12,3 +12,4 @@ path = "src/main.rs"
 [dependencies]
 vader4-core = { path = "../vader4-core" }
 clap.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }

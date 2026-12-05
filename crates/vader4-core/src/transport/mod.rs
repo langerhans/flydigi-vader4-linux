@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use crate::model::{ConnectionMode, DeviceInfo, Slot};
-use crate::protocol::{CHUNK_DATA_LEN, GlobalSettings, RawFlashBlob};
+use crate::protocol::{Apex4Settings, CHUNK_DATA_LEN, GlobalSettings, RawFlashBlob};
 use crate::{Error, Result};
 
 /// Hardware transport abstraction for wired USB and in-memory mock controllers.
@@ -23,6 +23,41 @@ pub trait ControllerTransport {
 
     fn write_global_settings(&mut self, _settings: &GlobalSettings) -> Result<()> {
         Ok(())
+    }
+
+    /// Applies a force-trigger effect live (Apex 4). Not stored in any profile slot.
+    fn set_trigger_effect(
+        &mut self,
+        _side: crate::model::TriggerSide,
+        _effect: &crate::model::LiveTriggerEffect,
+    ) -> Result<()> {
+        Err(Error::Transport(
+            "live trigger effects need a controller with force triggers (Apex 4)".into(),
+        ))
+    }
+
+    /// Uploads a screen image / animation (Apex 4) and commits it to the controller.
+    /// `progress(done, total)` is called after each acknowledged packet.
+    fn upload_screen_frames(
+        &mut self,
+        _frames: &[Vec<u8>],
+        _interval_ms: u32,
+        _progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
+        Err(Error::Transport(
+            "screen upload needs a controller with a screen (Apex 4)".into(),
+        ))
+    }
+
+    /// Apex 4 controller-wide settings; `None` on other models.
+    fn read_apex4_settings(&mut self) -> Result<Option<Apex4Settings>> {
+        Ok(None)
+    }
+
+    fn write_apex4_settings(&mut self, _settings: &Apex4Settings) -> Result<()> {
+        Err(Error::Transport(
+            "Apex 4 settings are not supported by this controller".into(),
+        ))
     }
 }
 

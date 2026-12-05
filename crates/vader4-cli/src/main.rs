@@ -2,8 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod screen;
+
 use clap::{Parser, Subcommand};
-use vader4_core::model::{ButtonAction, PhysicalButton, Profile};
+use vader4_core::model::{ButtonAction, LiveTriggerEffect, PhysicalButton, Profile, TriggerSide};
 use vader4_core::profile::{diff_profiles, load_from_path, save_to_path};
 use vader4_core::protocol::codec::{ProfileCodec, Vader4Codec};
 use vader4_core::protocol::RawFlashBlob;
@@ -108,12 +110,38 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
+    /// Apply a force-trigger effect live (Apex 4). Nothing is saved to a profile slot:
+    /// switching profiles or `vader4ctl trigger reset` restores the stored trigger settings.
+    ///
+    /// Values are the raw bytes Flydigi Space Station sends (0..=255).
+    /// Example: `vader4ctl trigger right race --stroke 40 --resistance 120`
+    Trigger {
+        #[command(subcommand)]
+        action: TriggerAction,
+    },
+
+    /// Apex 4 screen image / animation
+    Screen {
+        #[command(subcommand)]
+        action: ScreenAction,
+    },
+
     /// Read or update controller-wide hardware settings
+    ///
+    /// Apex 4: --sleep (0, 1, 5, 15, 60, 180 min; 0 = never), --quick-switch, --status-bar.
+    /// Vader 4 Pro: --polling-rate, --sleep, --stick-resolution, --anti-jitter, --auto-correct,
+    /// --rebounce.
     Global {
         #[arg(long, value_name = "HZ")]
         polling_rate: Option<u16>,
         #[arg(long, value_name = "MIN")]
         sleep: Option<u8>,
+        /// Apex 4: switch onboard profiles with a button combo
+        #[arg(long)]
+        quick_switch: Option<bool>,
+        /// Apex 4: keep the screen status bar always visible
+        #[arg(long)]
+        status_bar: Option<bool>,
         #[arg(long, value_name = "BITS")]
         stick_resolution: Option<u8>,
         #[arg(long)]
@@ -123,6 +151,133 @@ enum Commands {
         #[arg(long)]
         rebounce: Option<bool>,
     },
+}
+
+#[derive(Subcommand)]
+enum ScreenAction {
+    /// Upload a PNG/JPEG/GIF (fitted to 160x80, up to 35 frames) or a raw 25604-byte-frame .bin
+    ///
+    /// This writes to the controller's flash. Space Station's factory animation is
+    /// `Configs/Controller/k2/default/default_screen_image_84.bin`.
+    Upload {
+        path: PathBuf,
+        /// Frame interval for animations (100 ms steps, max 2500; default: from the GIF)
+        #[arg(long, value_name = "MS")]
+        interval_ms: Option<u32>,
+        #[arg(long, value_enum, default_value = "cover")]
+        fit: screen::Fit,
+        /// Also save what will be shown as a PNG (frames stacked vertically)
+        #[arg(long, value_name = "PNG")]
+        preview: Option<PathBuf>,
+        /// Prepare (and preview) only; do not upload
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TriggerAction {
+    /// Effect on the left trigger
+    Left {
+        #[command(subcommand)]
+        effect: EffectArg,
+    },
+    /// Effect on the right trigger
+    Right {
+        #[command(subcommand)]
+        effect: EffectArg,
+    },
+    /// Same effect on both triggers
+    Both {
+        #[command(subcommand)]
+        effect: EffectArg,
+    },
+    /// Restore the active profile's stored trigger settings (re-selects the active slot)
+    Reset,
+}
+
+#[derive(Subcommand)]
+enum EffectArg {
+    /// No resistance
+    Off,
+    /// Constant resistance from the stroke point
+    Race {
+        #[arg(long, default_value_t = 0)]
+        stroke: u8,
+        #[arg(long, default_value_t = 30)]
+        resistance: u8,
+        #[arg(long)]
+        match_stroke: bool,
+    },
+    /// Resistance with a vibrating click point
+    Sniper {
+        #[arg(long, default_value_t = 0)]
+        stroke: u8,
+        #[arg(long, default_value_t = 1)]
+        pressure: u8,
+        #[arg(long, default_value_t = 50)]
+        strength: u8,
+        #[arg(long, default_value_t = 15)]
+        frequency: u8,
+        #[arg(long)]
+        match_stroke: bool,
+    },
+    /// Resistance section that kicks back
+    Recoil {
+        #[arg(long, default_value_t = 50)]
+        stroke: u8,
+        #[arg(long, default_value_t = 30)]
+        recoil_stroke: u8,
+        #[arg(long, default_value_t = 1)]
+        strength: u8,
+        #[arg(long)]
+        match_stroke: bool,
+    },
+    /// Trigger locks at the stroke point
+    Lock {
+        #[arg(long, default_value_t = 50)]
+        stroke: u8,
+        #[arg(long, default_value_t = 1)]
+        strength: u8,
+        #[arg(long)]
+        match_stroke: bool,
+    },
+    /// Continuous trigger vibration
+    Vibration {
+        #[arg(long, default_value_t = 0)]
+        stroke: u8,
+        #[arg(long, default_value_t = 1)]
+        pressure: u8,
+        #[arg(long, default_value_t = 50)]
+        strength: u8,
+        #[arg(long, default_value_t = 15)]
+        frequency: u8,
+        #[arg(long)]
+        match_stroke: bool,
+    },
+}
+
+impl From<EffectArg> for LiveTriggerEffect {
+    fn from(e: EffectArg) -> Self {
+        match e {
+            EffectArg::Off => Self::Off,
+            EffectArg::Race { stroke, resistance, match_stroke } => {
+                Self::Race { stroke, resistance, match_stroke }
+            }
+            EffectArg::Sniper { stroke, pressure, strength, frequency, match_stroke } => {
+                Self::Sniper { stroke, pressure, strength, frequency, match_stroke }
+            }
+            EffectArg::Recoil { stroke, recoil_stroke, strength, match_stroke } => {
+                Self::Recoil { stroke, recoil_stroke, strength, match_stroke }
+            }
+            EffectArg::Lock { stroke, strength, match_stroke } => {
+                Self::Lock { stroke, strength, match_stroke }
+            }
+            EffectArg::Vibration { stroke, pressure, strength, frequency, match_stroke } => {
+                Self::Vibration { stroke, pressure, strength, frequency, match_stroke }
+            }
+        }
+    }
 }
 
 fn parse_slot(s: &str) -> std::result::Result<Slot, String> {
@@ -323,15 +478,129 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Commands::Screen {
+            action:
+                ScreenAction::Upload {
+                    path,
+                    interval_ms,
+                    fit,
+                    preview,
+                    dry_run,
+                },
+        } => {
+            let prepared = screen::prepare(&path, fit, interval_ms)?;
+            for note in &prepared.notes {
+                eprintln!("note: {note}");
+            }
+            let n = prepared.frames.len();
+            println!(
+                "Prepared {n} frame(s) of 160x80{}",
+                if n > 1 {
+                    format!(", {} ms per frame", prepared.interval_ms)
+                } else {
+                    String::new()
+                }
+            );
+            if let Some(out) = preview {
+                screen::write_preview(&prepared.frames, &out)?;
+                println!("Saved preview to {}", out.display());
+            }
+            if dry_run {
+                return Ok(());
+            }
+            let mut transport = WiredUsbTransport::open()?;
+            let mut last_pct = usize::MAX;
+            transport.upload_screen_frames(&prepared.frames, prepared.interval_ms, &mut |done, total| {
+                let pct = done * 100 / total;
+                if pct != last_pct {
+                    last_pct = pct;
+                    eprint!("\rUploading to controller: {pct:3}%");
+                }
+            })?;
+            eprintln!();
+            println!("Screen image uploaded ({n} frame(s))");
+            Ok(())
+        }
+        Commands::Trigger { action } => {
+            let mut transport = WiredUsbTransport::open()?;
+            let (sides, effect): (&[TriggerSide], EffectArg) = match action {
+                TriggerAction::Left { effect } => (&[TriggerSide::Left], effect),
+                TriggerAction::Right { effect } => (&[TriggerSide::Right], effect),
+                TriggerAction::Both { effect } => {
+                    (&[TriggerSide::Left, TriggerSide::Right], effect)
+                }
+                TriggerAction::Reset => {
+                    let slot = transport.device_info()?.active_slot;
+                    transport.set_active_slot(slot)?;
+                    println!("Restored the stored trigger settings of {slot}");
+                    return Ok(());
+                }
+            };
+            let effect = LiveTriggerEffect::from(effect);
+            for (i, s) in sides.iter().enumerate() {
+                if i > 0 {
+                    // Space Station waits 100 ms between left and right.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                transport.set_trigger_effect(*s, &effect)?;
+            }
+            println!("Applied live trigger effect {effect:?} (not saved to the profile)");
+            Ok(())
+        }
         Commands::Global {
             polling_rate,
             sleep,
+            quick_switch,
+            status_bar,
             stick_resolution,
             anti_jitter,
             auto_correct,
             rebounce,
         } => {
             let mut transport = WiredUsbTransport::open()?;
+            if let Some(mut apex) = transport.read_apex4_settings()? {
+                let vader_only = [
+                    ("--polling-rate", polling_rate.is_some()),
+                    ("--stick-resolution", stick_resolution.is_some()),
+                    ("--anti-jitter", anti_jitter.is_some()),
+                    ("--auto-correct", auto_correct.is_some()),
+                    ("--rebounce", rebounce.is_some()),
+                ];
+                if let Some((flag, _)) = vader_only.iter().find(|(_, set)| *set) {
+                    return Err(Error::Validation(format!(
+                        "{flag} is not available on the Apex 4 (Space Station does not offer it); \
+                         supported: --sleep, --quick-switch, --status-bar"
+                    )));
+                }
+                let before = apex;
+                if let Some(min) = sleep {
+                    apex.sleep_timeout_min = min;
+                }
+                if let Some(v) = quick_switch {
+                    apex.quick_switch_config = v;
+                }
+                if let Some(v) = status_bar {
+                    apex.status_bar_always_on = v;
+                }
+                if apex != before {
+                    transport.write_apex4_settings(&apex)?;
+                    println!("Updated Apex 4 settings:");
+                }
+                let sleep_text = match apex.sleep_timeout_min {
+                    0 => "never".to_string(),
+                    m => format!("{m} min"),
+                };
+                println!(
+                    "Sleep: {sleep_text} | Quick-switch profiles: {} | Status bar always on: {}",
+                    apex.quick_switch_config, apex.status_bar_always_on
+                );
+                return Ok(());
+            }
+            if quick_switch.is_some() || status_bar.is_some() {
+                return Err(Error::Validation(
+                    "--quick-switch and --status-bar are Apex 4 settings".into(),
+                ));
+            }
             let mut gs = transport.read_global_settings()?.ok_or_else(|| {
                 Error::Transport("controller did not return global settings".into())
             })?;

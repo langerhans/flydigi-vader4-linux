@@ -20,7 +20,7 @@ pub use gyro::{GyroActivation, GyroConfig, GyroOutputMode};
 pub use lighting::{LedMode, LightingConfig, RgbColor, RumbleConfig};
 pub use macros::{MacroDefinition, MacroStep, MacroTriggerMode, MacrosConfig};
 pub use sticks::{CircularityMode, CurvePoint, StickConfig, SticksConfig};
-pub use triggers::{ForceFeedback, TriggerConfig, TriggersConfig};
+pub use triggers::{ForceFeedback, LiveTriggerEffect, TriggerConfig, TriggerSide, TriggersConfig};
 
 /// Supported onboard profile slots (1..=4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
