@@ -6,7 +6,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors produced by profile parsing, validation, protocol framing, or USB transport.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("No wired Flydigi Vader 4 Pro controller detected")]
+    #[error("No Flydigi controller found (USB cable or 2.4 GHz dongle)")]
     DeviceNotFound,
 
     #[error("USB/HID transport error: {0}")]
