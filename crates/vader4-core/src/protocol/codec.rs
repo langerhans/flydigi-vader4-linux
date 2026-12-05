@@ -1,5 +1,6 @@
 use super::{
-    NEW_LED_LEN, RawFlashBlob, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN, V31_READ_PACKAGES,
+    NEW_LED_LEN, RawFlashBlob, V30_CONFIG_LEN, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN,
+    V31_READ_PACKAGES,
 };
 use crate::model::{
     BasicConfig, ButtonAction, ButtonMapping, ButtonsConfig, CircularityMode, CurvePoint,
@@ -54,6 +55,9 @@ impl Vader4Codec {
 
     /// Encodes `profile` into V3.1 config bytes (`840` B, compatible with `830`-byte writes) and
     /// `500`-byte `NewLedConfig` bytes, optionally preserving untouched/reserved bytes from `base`.
+    ///
+    /// When `base` is a V3.0 (`790` B, Apex 4) slot, the output keeps the base header bytes
+    /// `[0..3]` and is truncated to `790` bytes so it matches the controller's layout.
     pub fn encode_profile_onto(
         &self,
         profile: &Profile,
@@ -61,6 +65,7 @@ impl Vader4Codec {
     ) -> Result<RawFlashBlob> {
         profile.validate()?;
 
+        let v30_base = base.filter(|b| b.is_v30());
         let mut buf = vec![0xFFu8; V31_CONFIG_READ_LEN];
         if let Some(base_blob) = base {
             let copy_len = base_blob.bytes.len().min(V31_CONFIG_READ_LEN);
@@ -78,10 +83,13 @@ impl Vader4Codec {
             buf[802..814].copy_from_slice(&[0, 50, 62, 75, 87, 100, 112, 125, 137, 150, 0, 0]);
         }
 
-        // Header [0..3]: version "3.1" ([1, 3]) and package length header (84 -> 83 packages max)
-        buf[0] = 1;
-        buf[1] = 3;
-        buf[2] = V31_READ_PACKAGES as u8;
+        // Header [0..3]: version "3.1" ([1, 3]) and package length header (84 -> 83 packages max).
+        // V3.0 (Apex 4) slots keep their own header bytes from `base`.
+        if v30_base.is_none() {
+            buf[0] = 1;
+            buf[1] = 3;
+            buf[2] = V31_READ_PACKAGES as u8;
+        }
 
         // Legacy LED block [3..13]
         encode_legacy_led(&profile.lighting, &mut buf[3..13]);
@@ -159,6 +167,24 @@ impl Vader4Codec {
         }
         encode_new_led(&profile.lighting, &mut led_buf, preserve_led_hdr);
 
+        // Keep the slot's original bytes for every section the caller did not change, so that
+        // settings the profile model cannot represent (per-LED colours, trigger force modes,
+        // turbo details, ...) survive an edit of an unrelated field.
+        if let Some(base_blob) = base {
+            if let Ok(base_profile) = self.decode_profile(base_blob) {
+                preserve_unchanged_sections(
+                    profile,
+                    &base_profile,
+                    base_blob,
+                    &mut buf,
+                    &mut led_buf,
+                );
+            }
+        }
+
+        if v30_base.is_some() {
+            buf.truncate(V30_CONFIG_LEN);
+        }
         Ok(RawFlashBlob::with_led(buf, led_buf))
     }
 }
@@ -169,16 +195,16 @@ impl ProfileCodec for Vader4Codec {
     }
 
     fn decode_profile(&self, raw: &RawFlashBlob) -> Result<Profile> {
-        if raw.bytes.len() < V31_CONFIG_WRITE_LEN {
+        if raw.bytes.len() < V30_CONFIG_LEN {
             return Err(Error::Protocol(format!(
-                "V3.1 config buffer too short: {} bytes (expected at least {V31_CONFIG_WRITE_LEN})",
+                "config buffer too short: {} bytes (expected at least {V30_CONFIG_LEN})",
                 raw.bytes.len()
             )));
         }
         let d = &raw.bytes;
         if d[1] != 3 {
             return Err(Error::Protocol(format!(
-                "unsupported protocol version byte {} at offset 1; expected 3 (V3.1)",
+                "unsupported protocol version byte {} at offset 1; expected 3 (V3.0/V3.1)",
                 d[1]
             )));
         }
@@ -195,8 +221,13 @@ impl ProfileCodec for Vader4Codec {
         let macros = decode_macros(&d[230..768]);
         let buttons = decode_key_mappings(&d[13..109], &macros, &d[230..768]);
 
-        let left_extra = &d[790..802];
-        let right_extra = &d[802..814];
+        // V3.0 (Apex 4) slots have no extra stick block; 0xFF means "absent" to `decode_stick`.
+        const NO_EXTRA: [u8; 12] = [0xFF; 12];
+        let (left_extra, right_extra) = if d.len() >= V31_CONFIG_WRITE_LEN {
+            (&d[790..802], &d[802..814])
+        } else {
+            (&NO_EXTRA[..], &NO_EXTRA[..])
+        };
         let sticks = SticksConfig {
             left: decode_stick(&d[109..116], left_extra),
             right: decode_stick(&d[116..123], right_extra),
@@ -235,6 +266,113 @@ impl ProfileCodec for Vader4Codec {
         };
         profile.validate()?;
         Ok(profile)
+    }
+}
+
+/// Copies `base` bytes back over `buf` for `range` (clamped to both buffers).
+fn keep_base(buf: &mut [u8], base: &[u8], range: std::ops::Range<usize>) {
+    let end = range.end.min(buf.len()).min(base.len());
+    if range.start < end {
+        buf[range.start..end].copy_from_slice(&base[range.start..end]);
+    }
+}
+
+fn mapping_for(buttons: &ButtonsConfig, btn: PhysicalButton) -> Option<&ButtonMapping> {
+    buttons.mappings.iter().find(|m| m.physical == btn)
+}
+
+/// Restores base-slot bytes for every profile section whose decoded value is unchanged.
+///
+/// `profile` was encoded over `base_blob` into `buf` / `led_buf`; `base_profile` is
+/// `base_blob` decoded. A section is only re-encoded when the caller actually changed it.
+fn preserve_unchanged_sections(
+    profile: &Profile,
+    base_profile: &Profile,
+    base_blob: &RawFlashBlob,
+    buf: &mut [u8],
+    led_buf: &mut [u8],
+) {
+    let base = &base_blob.bytes;
+
+    // Reserved / bookkeeping bytes are never modelled.
+    keep_base(buf, base, 225..230);
+    keep_base(buf, base, 768..770);
+    keep_base(buf, base, 814..820);
+    keep_base(buf, base, 836..840);
+
+    if profile.lighting == base_profile.lighting {
+        keep_base(buf, base, 3..13);
+        if let Some(base_led) = base_blob.led_bytes.as_deref() {
+            if base_led.len() == led_buf.len() {
+                led_buf.copy_from_slice(base_led);
+            }
+        }
+    }
+
+    // Key mapping [13..109]: per key. Keys the model cannot represent always keep their bytes.
+    let macros_equal = profile.macros == base_profile.macros;
+    for key_id in 0..32u8 {
+        let keep = match key_id_to_button(key_id) {
+            None => true,
+            Some(btn) => {
+                let new = mapping_for(&profile.buttons, btn);
+                let old = mapping_for(&base_profile.buttons, btn);
+                let is_macro = |m: Option<&ButtonMapping>| {
+                    m.is_some_and(|m| matches!(m.action, ButtonAction::Macro { .. }))
+                };
+                new == old && (macros_equal || !(is_macro(new) || is_macro(old)))
+            }
+        };
+        if keep {
+            let start = 13 + usize::from(key_id) * 3;
+            keep_base(buf, base, start..start + 3);
+        }
+    }
+    if macros_equal {
+        keep_base(buf, base, 230..768);
+        keep_base(buf, base, 820..830);
+    }
+
+    if profile.sticks.left == base_profile.sticks.left {
+        keep_base(buf, base, 109..116);
+        keep_base(buf, base, 790..802);
+    }
+    if profile.sticks.right == base_profile.sticks.right {
+        keep_base(buf, base, 116..123);
+        keep_base(buf, base, 802..814);
+    }
+
+    if profile.triggers.left == base_profile.triggers.left {
+        keep_base(buf, base, 123..130);
+        keep_base(buf, base, 185..205);
+    }
+    if profile.triggers.right == base_profile.triggers.right {
+        keep_base(buf, base, 130..137);
+        keep_base(buf, base, 205..225);
+    }
+    if profile.triggers == base_profile.triggers
+        && profile.rumble.trigger_left == base_profile.rumble.trigger_left
+        && profile.rumble.trigger_right == base_profile.rumble.trigger_right
+    {
+        keep_base(buf, base, 154..183);
+    }
+    if profile.rumble.grip_left == base_profile.rumble.grip_left
+        && profile.rumble.grip_right == base_profile.rumble.grip_right
+    {
+        keep_base(buf, base, 145..154);
+    }
+
+    if profile.gyro == base_profile.gyro {
+        keep_base(buf, base, 137..145);
+        keep_base(buf, base, 830..836);
+    }
+
+    if profile.basic.dpad_8way == base_profile.basic.dpad_8way {
+        keep_base(buf, base, 183..185);
+    }
+
+    if profile.name == base_profile.name {
+        keep_base(buf, base, 770..790);
     }
 }
 
@@ -1307,6 +1445,107 @@ mod tests {
         assert!((decoded.gyro.sensitivity_y as i16 - 90).abs() <= 2);
         assert_eq!(decoded.lighting, profile.lighting);
         assert_eq!(decoded.rumble, profile.rumble);
+    }
+
+    /// Builds a V3.0 (Apex 4) 790-byte slot from the default encoding, with the header
+    /// bytes observed on live Apex 4 hardware (`[0, 3, 77]`).
+    fn apex4_v30_base() -> RawFlashBlob {
+        let full = Vader4Codec
+            .encode_profile(&Profile::default())
+            .expect("encode default");
+        let mut bytes = full.bytes[..V30_CONFIG_LEN].to_vec();
+        bytes[0..3].copy_from_slice(&[0, 3, 77]);
+        RawFlashBlob::with_led(bytes, full.led_bytes.expect("led"))
+    }
+
+    #[test]
+    fn v30_apex4_slot_decodes_and_reencodes_at_790_bytes() {
+        let codec = Vader4Codec;
+        let base = apex4_v30_base();
+        assert!(base.is_v30());
+
+        let decoded = codec.decode_profile(&base).expect("decode V3.0 slot");
+        assert_eq!(decoded.buttons, Profile::default().buttons);
+
+        let mut edited = decoded.clone();
+        edited.name = "Apex".into();
+        let updated = codec
+            .encode_profile_onto(&edited, Some(&base))
+            .expect("encode onto V3.0 base");
+        assert_eq!(updated.bytes.len(), V30_CONFIG_LEN);
+        assert_eq!(&updated.bytes[0..3], &[0, 3, 77]);
+        assert_eq!(codec.decode_profile(&updated).expect("re-decode").name, "Apex");
+    }
+
+    /// Live Apex 4 factory "racing" slot (790 B config + 500 B LED), which uses trigger
+    /// mode 3, per-LED colours and explicit M1–M4 self-mappings the model does not represent.
+    fn apex4_racing_slot() -> RawFlashBlob {
+        let hex: String = include_str!("testdata/apex4_slot4_racing.hex")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+            .collect();
+        RawFlashBlob::from_archive_bytes(&bytes).expect("archive")
+    }
+
+    fn changed_offsets(a: &[u8], b: &[u8]) -> Vec<usize> {
+        assert_eq!(a.len(), b.len());
+        (0..a.len()).filter(|&i| a[i] != b[i]).collect()
+    }
+
+    #[test]
+    fn unchanged_profile_reencodes_byte_identical() {
+        let codec = Vader4Codec;
+        let base = apex4_racing_slot();
+        let profile = codec.decode_profile(&base).expect("decode");
+        let out = codec.encode_profile_onto(&profile, Some(&base)).expect("encode");
+        assert_eq!(out, base);
+    }
+
+    #[test]
+    fn rename_only_touches_name_bytes() {
+        let codec = Vader4Codec;
+        let base = apex4_racing_slot();
+        let mut profile = codec.decode_profile(&base).expect("decode");
+        profile.name = "ApexTest".into();
+        let out = codec.encode_profile_onto(&profile, Some(&base)).expect("encode");
+
+        let changed = changed_offsets(&base.bytes, &out.bytes);
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|i| (770..786).contains(i)), "{changed:?}");
+        assert_eq!(out.led_bytes, base.led_bytes);
+    }
+
+    #[test]
+    fn remapping_one_button_only_touches_that_key() {
+        let codec = Vader4Codec;
+        let base = apex4_racing_slot();
+        let mut profile = codec.decode_profile(&base).expect("decode");
+        profile.buttons.mappings.retain(|m| m.physical != PhysicalButton::M1);
+        profile.buttons.mappings.push(ButtonMapping {
+            physical: PhysicalButton::M1,
+            action: ButtonAction::GamepadButton {
+                button: PhysicalButton::A,
+            },
+            turbo: None,
+        });
+        let out = codec.encode_profile_onto(&profile, Some(&base)).expect("encode");
+
+        let m1 = 13 + 18 * 3;
+        let changed = changed_offsets(&base.bytes, &out.bytes);
+        assert!(changed.iter().all(|i| (m1..m1 + 3).contains(i)), "{changed:?}");
+        assert_eq!(out.bytes[m1], 4, "M1 -> A (key id 4)");
+    }
+
+    #[test]
+    fn v30_archive_roundtrips_through_file_format() {
+        let base = apex4_v30_base();
+        let archive = base.to_archive_bytes();
+        assert_eq!(archive.len(), V30_CONFIG_LEN + NEW_LED_LEN);
+        assert_eq!(RawFlashBlob::from_archive_bytes(&archive).expect("parse"), base);
     }
 
     #[test]

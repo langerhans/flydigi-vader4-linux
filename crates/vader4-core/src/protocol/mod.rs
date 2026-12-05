@@ -11,6 +11,8 @@ pub const VID_XINPUT: u16 = 0x045E;
 pub const PID_XINPUT: u16 = 0x028E;
 /// Wired XInput serial string observed on Vader 4 Pro.
 pub const XINPUT_SERIAL_VADER4: &str = "FLYDIGI_VADER4";
+/// Wired XInput serial string observed on Apex 4 (`"Flydigi APEX 4"` USB descriptor).
+pub const XINPUT_SERIAL_APEX4: &str = "Flydigi APEX 4";
 
 /// Verified wired DInput / Flydigi vendor HID (VID, PID) pairs.
 pub const DINPUT_VID_PIDS: &[(u16, u16)] = &[
@@ -29,6 +31,13 @@ pub const DINPUT_VENDOR_INTERFACE_INDEX: i32 = 2;
 pub const DEVICE_ID_VADER4: u8 = 85;
 pub const DEVICE_ID_VADER4_ACC: u8 = 91;
 pub const DEVICE_ID_VADER4_JL: u8 = 105;
+/// Hardware device ID reported by the Flydigi Apex 4 (`GamePadInfo[16]`, live-verified on FW 6.8.3.7).
+pub const DEVICE_ID_APEX4: u8 = 84;
+
+/// V3.0 profile payload (Apex 4): same layout as V3.1 bytes `0..790`, without the V3.1 tail
+/// (extra stick curves, macro repeat, motion curve). Transferred as `79` ten-byte packages.
+pub const V30_CONFIG_LEN: usize = 790;
+pub const V30_PACKAGES: usize = 79;
 
 /// V3.1 profile payload lengths and 10-byte packet counts.
 pub const V31_CONFIG_READ_LEN: usize = 840;
@@ -59,20 +68,46 @@ pub fn is_vader4_device_id(id: u8) -> bool {
     )
 }
 
+/// Returns `true` if `id` is a Flydigi Apex 4.
+pub fn is_apex4_device_id(id: u8) -> bool {
+    id == DEVICE_ID_APEX4
+}
+
 /// Returns `true` if `(vid, pid)` matches a known wired DInput Flydigi interface.
 pub fn is_dinput_vid_pid(vid: u16, pid: u16) -> bool {
     DINPUT_VID_PIDS.contains(&(vid, pid))
 }
 
-/// Returns `true` if a USB serial matches a wired XInput Vader 4 Pro
-/// (`"Flydigi VADER4"` on USB descriptors or `"FLYDIGI_VADER4"` in Windows PnP IDs).
-pub fn is_vader4_xinput_serial(serial: &str) -> bool {
-    let normalized: String = serial
+fn normalize_serial(serial: &str) -> String {
+    serial
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '_')
         .map(|c| c.to_ascii_lowercase())
-        .collect();
-    normalized == "flydigivader4"
+        .collect()
+}
+
+/// Returns `true` if a USB serial matches a wired XInput Vader 4 Pro
+/// (`"Flydigi VADER4"` on USB descriptors or `"FLYDIGI_VADER4"` in Windows PnP IDs).
+pub fn is_vader4_xinput_serial(serial: &str) -> bool {
+    normalize_serial(serial) == "flydigivader4"
+}
+
+/// Returns `true` if a USB serial matches a wired XInput Apex 4 (`"Flydigi APEX 4"`).
+pub fn is_apex4_xinput_serial(serial: &str) -> bool {
+    normalize_serial(serial) == "flydigiapex4"
+}
+
+/// Returns `true` if a wired XInput USB serial belongs to a supported Flydigi controller.
+pub fn is_supported_xinput_serial(serial: &str) -> bool {
+    is_vader4_xinput_serial(serial) || is_apex4_xinput_serial(serial)
+}
+
+/// Human-readable model name inferred from a wired XInput USB serial string.
+pub fn model_name_from_serial(serial: Option<&str>) -> &'static str {
+    match serial {
+        Some(s) if is_apex4_xinput_serial(s) => "Flydigi Apex 4",
+        _ => "Flydigi Vader 4 Pro",
+    }
 }
 
 /// Raw onboard flash bytes for one profile slot before/after codec serialization.
@@ -111,10 +146,22 @@ impl RawFlashBlob {
         out
     }
 
-    /// Restores a `RawFlashBlob` from an archive file (`830`, `840`, `1330`, or `1340` bytes).
+    /// Returns `true` if the config bytes use the shorter V3.0 (Apex 4, `790` B) layout.
+    pub fn is_v30(&self) -> bool {
+        self.bytes.len() == V30_CONFIG_LEN
+    }
+
+    /// Restores a `RawFlashBlob` from an archive file
+    /// (`790`, `830`, `840`, `1290`, `1330`, or `1340` bytes).
     pub fn from_archive_bytes(raw: &[u8]) -> Result<Self> {
         match raw.len() {
-            V31_CONFIG_WRITE_LEN | V31_CONFIG_READ_LEN => Ok(Self::new(raw.to_vec())),
+            V30_CONFIG_LEN | V31_CONFIG_WRITE_LEN | V31_CONFIG_READ_LEN => {
+                Ok(Self::new(raw.to_vec()))
+            }
+            len if len == V30_CONFIG_LEN + NEW_LED_LEN => Ok(Self::with_led(
+                raw[..V30_CONFIG_LEN].to_vec(),
+                raw[V30_CONFIG_LEN..].to_vec(),
+            )),
             len if len == V31_CONFIG_WRITE_LEN + NEW_LED_LEN => Ok(Self::with_led(
                 raw[..V31_CONFIG_WRITE_LEN].to_vec(),
                 raw[V31_CONFIG_WRITE_LEN..].to_vec(),
@@ -124,7 +171,7 @@ impl RawFlashBlob {
                 raw[V31_CONFIG_READ_LEN..].to_vec(),
             )),
             other => Err(Error::Protocol(format!(
-                "invalid raw slot archive size {other}; expected 830, 840, 1330, or 1340 bytes"
+                "invalid raw slot archive size {other}; expected 790, 830, 840, 1290, 1330, or 1340 bytes"
             ))),
         }
     }
@@ -192,7 +239,7 @@ impl GlobalSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::is_vader4_xinput_serial;
+    use super::{is_apex4_xinput_serial, is_supported_xinput_serial, is_vader4_xinput_serial};
 
     #[test]
     fn matches_both_usb_descriptor_and_windows_xinput_serial_formats() {
@@ -201,5 +248,15 @@ mod tests {
         assert!(is_vader4_xinput_serial("flydigi_vader4"));
         assert!(!is_vader4_xinput_serial("FLYDIGI_APEX4"));
         assert!(!is_vader4_xinput_serial(""));
+    }
+
+    #[test]
+    fn matches_apex4_xinput_serial() {
+        assert!(is_apex4_xinput_serial("Flydigi APEX 4"));
+        assert!(is_apex4_xinput_serial("FLYDIGI_APEX4"));
+        assert!(!is_apex4_xinput_serial("Flydigi VADER4"));
+        assert!(is_supported_xinput_serial("Flydigi APEX 4"));
+        assert!(is_supported_xinput_serial("Flydigi VADER4"));
+        assert!(!is_supported_xinput_serial("Flydigi Other"));
     }
 }

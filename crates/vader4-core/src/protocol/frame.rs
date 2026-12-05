@@ -98,8 +98,10 @@ pub mod xinput {
         SaveFlashAck {
             ok: bool,
         },
+        /// `status` is the raw result byte (`[17]`): Vader 4 Pro answers `0` on success,
+        /// Apex 4 answers `1`.
         SwitchConfigAck {
-            ok: bool,
+            status: u8,
         },
     }
 
@@ -250,7 +252,7 @@ pub mod xinput {
                     slot_idx: buf[19],
                 }),
                 3 => Some(XInputResponse::SaveFlashAck { ok: buf[17] == 1 }),
-                5 => Some(XInputResponse::SwitchConfigAck { ok: buf[17] == 0 }),
+                5 => Some(XInputResponse::SwitchConfigAck { status: buf[17] }),
                 7 => {
                     let mut raw = [0u8; 10];
                     raw.copy_from_slice(&buf[17..27]);

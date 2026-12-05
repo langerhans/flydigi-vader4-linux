@@ -10,6 +10,10 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{seria
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="FLYDIGI_VADER4", MODE="0660", GROUP="input", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="FLYDIGI_VADER4", MODE="0660", GROUP="input", TAG+="uaccess"
 
+# Wired XInput mode, Flydigi Apex 4 (VID 0x045e, PID 0x028e, USB serial "Flydigi APEX 4")
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="Flydigi APEX 4", MODE="0660", GROUP="input", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="Flydigi APEX 4", MODE="0660", GROUP="input", TAG+="uaccess"
+
 # Wired DInput / Flydigi vendor HID mode (VID 0x04b4 PIDs 2410, 2411, 2412, 2414; VID 0x04b5 PIDs 2413, 2415)
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="2410", MODE="0660", GROUP="input", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="2410", MODE="0660", GROUP="input", TAG+="uaccess"

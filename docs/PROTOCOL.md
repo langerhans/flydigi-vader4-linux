@@ -14,6 +14,7 @@
 | `85` (`0x55`) | `F4` | Flydigi Vader 4 Pro | V3 / V3.1 (`830`–`840` B config, `500` B NewLED) |
 | `91` (`0x5B`) | `F4ACC` | Flydigi Vader 4 Pro (Assassin's Creed Edition) | V3 / V3.1 |
 | `105` (`0x69`) | `F4_JL` | Flydigi Vader 4 Pro Variant (`F4_JL`) | V3 / V3.1 |
+| `84` (`0x54`) | — | Flydigi Apex 4 | V3.0 (`790` B config, `500` B NewLED) — see §7 |
 
 Feature flags active on `F4` (`85`, `91`, `105`):
 - `ProtocolVersion = 3` (with V3.1 `PackLengthNewV31 = 83`, i.e., `84` ten-byte packages `0..=83` on read)
@@ -331,3 +332,34 @@ Live wired XInput (`0x045E:0x028E`) reads across all 4 slots (`840`B config + `5
 2. **Macro Step Time Unit (`4B` entries in `230..768`) — VERIFIED ON LIVE ROUND-TRIP:** Onboard macros written at `10 ms` tick resolution (`50 ms` wait step encoded cleanly and read back identically via `vader4ctl dump` and `validate`).
 3. **`MotionCurve` Tail (`830..836`) — VERIFIED PRESENT:** Live hardware returns valid `0..=127` curve data at `[830..836]` (`[0, 63, 63, 127, 127, 127]`, `0xFF`-padded `836..840`), all within `84` ten-byte packages (`840` bytes). Both `vader4-core` transports transmit `84` chunks (`840`B) when encoding/writing full profiles.
 4. **`PackageLength` (`[2]`) & `RoundType` (`800`, `812`) — VERIFIED:** Live slots store `byte[2] = 83` or `84` while returning all `84` packages (`0..=83`). Factory `RoundType` is `0` (Radial) with `Edge = 0`; `2` represents Square/Rectangle. Also verified from live probing: XInput `GetAllFuncSetConfig` is subcommand **`80, 7`** (whereas `80, 4` returns all 4 slot `ConfigRandom` values).
+
+---
+
+## 7. Flydigi Apex 4 (V3.0 Layout) — Live Hardware Notes (`DeviceId=84`, `FW 6.8.3.7`)
+
+Verified read-only over wired XInput on Linux:
+
+| Property | Value |
+|---|---|
+| USB VID / PID | `0x045E` / `0x028E` (same as Vader 4 Pro) |
+| USB Manufacturer / Product / Serial | `Flydigi` / `Flydigi APEX 4` / `Flydigi APEX 4` |
+| Endpoints | Interface `0`, `EP 0x05` Interrupt OUT, `EP 0x81` Interrupt IN (`64` B) |
+| `GamePadInfo` (`A5 10`) | Same framing; `[16] = 84`, `[24] CpuType = 2`, `[26]` motion = `2` |
+| Config read (`A5 21 <cfgId>`) | **`79`** packages (`0..=78`) = **`790` bytes** |
+| NewLED read (`A5 26 <cfgId>`) | `50` packages = `500` bytes, same layout as §5 |
+| `FuncSetConfig` read (`A5 50 07`) | **No response** — global settings are not read or written for Apex 4 |
+| `ReadAllConfigRandomIds` (`A5 50 04`) | Responds, all `0xFF` |
+
+Config layout: bytes `0..790` match the V3.1 table in §4 field-for-field (key mapping, stick/trigger
+curves, motion, motors, auto-trigger, macros, UTF-16LE name). The V3.1 tail (`790..840`: extra stick
+curves, `MacroRepeat`, `MotionCurve`) is absent. Header bytes on factory slots are `[0, 3, 77]`
+(version `"3.0"`); `vader4-core` preserves them from the slot it overwrites and writes exactly `79`
+packages. Profile writes reuse the Vader 4 Pro `A5 25` / `A5 24` / `A5 2A` / `A5 29` sequence and
+are verified on hardware (byte-identical rewrite and a profile-name change, read back and restored).
+
+Apex 4 differences from Vader 4 Pro, verified live:
+- **Reading (`A5 21`) or writing (`A5 25`) a slot makes it the active profile** (`GamePadInfo[27]`
+  follows it). `vader4-core` queries the active slot before each Apex 4 transfer and switches back
+  afterwards.
+- **`SwitchConfig` (`A5 50 05 <cfgId>`) reports success as `[17] == 1`**, not `0`.
+

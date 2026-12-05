@@ -6,8 +6,9 @@ use crate::model::{ConnectionMode, DeviceInfo, Slot};
 use crate::protocol::frame::{self, xinput};
 use crate::protocol::{
     CHUNK_DATA_LEN, GlobalSettings, NEW_LED_LEN, NEW_LED_PACKAGES, PID_XINPUT, RESPONSE_LEN,
-    RawFlashBlob, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN, V31_READ_PACKAGES,
-    V31_WRITE_PACKAGES, VID_XINPUT, is_vader4_device_id,
+    RawFlashBlob, V30_CONFIG_LEN, V30_PACKAGES, V31_CONFIG_READ_LEN, V31_CONFIG_WRITE_LEN,
+    V31_READ_PACKAGES, V31_WRITE_PACKAGES, VID_XINPUT, is_apex4_device_id, is_apex4_xinput_serial,
+    is_vader4_device_id,
 };
 use crate::{Error, Result};
 
@@ -31,15 +32,19 @@ pub struct XInputSession<P: XInputPipe> {
     pipe: P,
     info: DeviceInfo,
     last_written_slot: Slot,
+    /// `true` for controllers using the shorter V3.0 (`790` B) config layout (Apex 4).
+    v30_layout: bool,
 }
 
 impl<P: XInputPipe> XInputSession<P> {
     /// Wraps `pipe` and queries initial controller metadata (`GamePadInfo`).
     pub fn new(pipe: P, serial: Option<String>) -> Self {
+        let model = crate::protocol::model_name_from_serial(serial.as_deref()).to_string();
+        let v30_layout = serial.as_deref().is_some_and(is_apex4_xinput_serial);
         let mut session = Self {
             pipe,
             info: DeviceInfo {
-                model: "Flydigi Vader 4 Pro".to_string(),
+                model,
                 firmware_version: "unknown".to_string(),
                 active_slot: Slot::Slot1,
                 mode: ConnectionMode::WiredXInput,
@@ -48,6 +53,7 @@ impl<P: XInputPipe> XInputSession<P> {
                 pid: PID_XINPUT,
             },
             last_written_slot: Slot::Slot1,
+            v30_layout,
         };
         session.query_device_metadata();
         session
@@ -73,7 +79,12 @@ impl<P: XInputPipe> XInputSession<P> {
                             fw_major >> 4,
                             fw_major & 0x0F
                         );
-                        if !is_vader4_device_id(device_id) {
+                        let is_apex4 = is_apex4_device_id(device_id)
+                            || self.info.serial.as_deref().is_some_and(is_apex4_xinput_serial);
+                        self.v30_layout = is_apex4;
+                        if is_apex4 {
+                            self.info.model = format!("Flydigi Apex 4 (DeviceId {device_id})");
+                        } else if !is_vader4_device_id(device_id) {
                             self.info.model =
                                 format!("Flydigi Controller (DeviceId {device_id})");
                         }
@@ -85,6 +96,15 @@ impl<P: XInputPipe> XInputSession<P> {
                     }
                 }
             }
+        }
+    }
+
+    /// Number of ten-byte config packages a full slot read returns, and the minimum accepted.
+    fn config_read_packages(&self) -> (usize, usize) {
+        if self.v30_layout {
+            (V30_PACKAGES, V30_PACKAGES)
+        } else {
+            (V31_READ_PACKAGES, V31_WRITE_PACKAGES)
         }
     }
 
@@ -137,17 +157,68 @@ impl<P: XInputPipe> XInputSession<P> {
             "failed writing XInput {label} chunk {pkg_idx}"
         )))
     }
-}
 
-impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
-    fn device_info(&self) -> Result<DeviceInfo> {
-        Ok(self.info.clone())
+    /// Apex 4 makes any slot it reads or writes the active profile. Returns the slot index
+    /// that was active beforehand so it can be switched back; `None` on other models.
+    fn active_slot_idx_before_transfer(&mut self) -> Option<u8> {
+        if !self.v30_layout {
+            return None;
+        }
+        self.send_safe(&xinput::cmd_gamepad_info()).ok()?;
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(Some(xinput::XInputResponse::GamePadInfo {
+                active_slot_idx, ..
+            })) = self.read_packet()
+            {
+                return Some(active_slot_idx);
+            }
+        }
+        None
     }
 
-    fn read_raw_slot(&mut self, slot: Slot) -> Result<RawFlashBlob> {
+    /// Switches back to `prev` (from [`Self::active_slot_idx_before_transfer`]) if a transfer
+    /// on `touched` changed the active slot.
+    fn restore_active_slot(&mut self, prev: Option<u8>, touched: Slot) -> Result<()> {
+        let Some(prev_idx) = prev else {
+            return Ok(());
+        };
+        if prev_idx == touched.as_u8() - 1 {
+            return Ok(());
+        }
+        let prev_slot = Slot::try_from(prev_idx.saturating_add(1)).map_err(Error::Protocol)?;
+        self.set_active_slot(prev_slot)
+    }
+
+    /// Never write a profile in one layout to a controller using the other.
+    fn check_write_layout(&self, blob: &RawFlashBlob) -> Result<()> {
+        if self.v30_layout {
+            if blob.bytes.len() != V30_CONFIG_LEN {
+                return Err(Error::Protocol(format!(
+                    "cannot write {} config bytes to {}; it uses the {V30_CONFIG_LEN}-byte V3.0 layout",
+                    blob.bytes.len(),
+                    self.info.model
+                )));
+            }
+        } else if blob.bytes.len() < V31_CONFIG_WRITE_LEN {
+            return Err(Error::Protocol(format!(
+                "cannot write {} config bytes; expected at least {V31_CONFIG_WRITE_LEN}",
+                blob.bytes.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Status byte the controller returns in `SwitchConfigAck` on success.
+    fn switch_ok_status(&self) -> u8 {
+        if self.v30_layout { 1 } else { 0 }
+    }
+
+    fn read_raw_slot_inner(&mut self, slot: Slot) -> Result<RawFlashBlob> {
         let slot_idx = slot.as_u8() - 1;
         self.send_safe(&xinput::cmd_read_config(slot_idx))?;
 
+        let (full_packages, min_packages) = self.config_read_packages();
         let mut cfg_chunks: BTreeMap<u8, [u8; CHUNK_DATA_LEN]> = BTreeMap::new();
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         let mut last_rx = Instant::now();
@@ -157,16 +228,16 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
             {
                 cfg_chunks.insert(pkg_idx, data);
                 last_rx = Instant::now();
-                if cfg_chunks.len() >= V31_READ_PACKAGES {
+                if cfg_chunks.len() >= full_packages {
                     break;
                 }
-            } else if cfg_chunks.len() >= V31_WRITE_PACKAGES
+            } else if cfg_chunks.len() >= min_packages
                 && last_rx.elapsed() >= Duration::from_millis(250)
             {
                 break;
             }
         }
-        let config_bytes = reassemble_chunks(&cfg_chunks, V31_WRITE_PACKAGES, "config")?;
+        let config_bytes = reassemble_chunks(&cfg_chunks, min_packages, "config")?;
 
         self.send_safe(&xinput::cmd_read_led(slot_idx))?;
         let mut led_chunks: BTreeMap<u8, [u8; CHUNK_DATA_LEN]> = BTreeMap::new();
@@ -188,15 +259,12 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         }
     }
 
-    fn write_raw_slot(&mut self, slot: Slot, blob: &RawFlashBlob) -> Result<()> {
-        if blob.bytes.len() < V31_CONFIG_WRITE_LEN {
-            return Err(Error::Protocol(format!(
-                "cannot write {} config bytes; expected at least {V31_CONFIG_WRITE_LEN}",
-                blob.bytes.len()
-            )));
-        }
+    fn write_raw_slot_inner(&mut self, slot: Slot, blob: &RawFlashBlob) -> Result<()> {
+        self.check_write_layout(blob)?;
 
-        let write_len = if blob.bytes.len() >= V31_CONFIG_READ_LEN {
+        let write_len = if self.v30_layout {
+            V30_CONFIG_LEN
+        } else if blob.bytes.len() >= V31_CONFIG_READ_LEN {
             V31_CONFIG_READ_LEN
         } else {
             V31_CONFIG_WRITE_LEN
@@ -251,6 +319,27 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         self.last_written_slot = slot;
         Ok(())
     }
+}
+
+impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
+    fn device_info(&self) -> Result<DeviceInfo> {
+        Ok(self.info.clone())
+    }
+
+    fn read_raw_slot(&mut self, slot: Slot) -> Result<RawFlashBlob> {
+        let prev = self.active_slot_idx_before_transfer();
+        let result = self.read_raw_slot_inner(slot);
+        self.restore_active_slot(prev, slot)?;
+        result
+    }
+
+    fn write_raw_slot(&mut self, slot: Slot, blob: &RawFlashBlob) -> Result<()> {
+        self.check_write_layout(blob)?;
+        let prev = self.active_slot_idx_before_transfer();
+        let result = self.write_raw_slot_inner(slot, blob);
+        self.restore_active_slot(prev, slot)?;
+        result
+    }
 
     fn save_flash(&mut self) -> Result<()> {
         self.send_safe(&xinput::cmd_open_key_map())?;
@@ -263,8 +352,8 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         self.send_safe(&xinput::cmd_switch_config(slot_idx))?;
         let deadline = Instant::now() + QUERY_TIMEOUT;
         while Instant::now() < deadline {
-            if let Some(xinput::XInputResponse::SwitchConfigAck { ok }) = self.read_packet()? {
-                return if ok {
+            if let Some(xinput::XInputResponse::SwitchConfigAck { status }) = self.read_packet()? {
+                return if status == self.switch_ok_status() {
                     self.info.active_slot = slot;
                     Ok(())
                 } else {
@@ -280,6 +369,10 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
     }
 
     fn read_global_settings(&mut self) -> Result<Option<GlobalSettings>> {
+        if self.v30_layout {
+            // Apex 4 does not answer the XInput `80, 7` FuncSetConfig query.
+            return Ok(None);
+        }
         self.send_safe(&xinput::cmd_get_func_config())?;
         let deadline = Instant::now() + QUERY_TIMEOUT;
         while Instant::now() < deadline {
@@ -291,6 +384,12 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
     }
 
     fn write_global_settings(&mut self, settings: &GlobalSettings) -> Result<()> {
+        if self.v30_layout {
+            return Err(Error::Transport(format!(
+                "global settings are not supported on {} (FuncSetConfig is unverified on this model)",
+                self.info.model
+            )));
+        }
         let (rate_wire, res_wire) = encode_global_setting_codes(settings)?;
         let cmds = [
             xinput::cmd_set_func_config(8, u8::from(!settings.trigger_anti_jitter)),
@@ -309,7 +408,7 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
     }
 }
 
-/// Linux libusb (`rusb`) Interrupt OUT/IN pipe for wired XInput (`045E:028E`, `FLYDIGI_VADER4`).
+/// Linux libusb (`rusb`) Interrupt OUT/IN pipe for wired XInput (`045E:028E`, `FLYDIGI_VADER4` / `Flydigi APEX 4`).
 #[cfg(all(target_os = "linux", feature = "usb"))]
 pub struct RusbXInputPipe {
     handle: rusb::DeviceHandle<rusb::Context>,
@@ -320,11 +419,11 @@ pub struct RusbXInputPipe {
 
 #[cfg(all(target_os = "linux", feature = "usb"))]
 impl RusbXInputPipe {
-    /// Discovers the wired Vader 4 Pro XInput interface via libusb and claims interface 0.
+    /// Discovers a wired Vader 4 Pro / Apex 4 XInput interface via libusb and claims interface 0.
     pub fn open() -> Result<(Self, Option<String>)> {
         use rusb::{Direction, TransferType, UsbContext};
 
-        use crate::protocol::is_vader4_xinput_serial;
+        use crate::protocol::is_supported_xinput_serial;
 
         let ctx = rusb::Context::new().map_err(|e| Error::Transport(e.to_string()))?;
         let devices = ctx.devices().map_err(|e| Error::Transport(e.to_string()))?;
@@ -349,7 +448,7 @@ impl RusbXInputPipe {
                 .ok();
             if !serial
                 .as_deref()
-                .is_some_and(is_vader4_xinput_serial)
+                .is_some_and(is_supported_xinput_serial)
             {
                 continue;
             }
@@ -442,11 +541,13 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use crate::protocol::{DEVICE_ID_VADER4, XINPUT_PREFIX};
+    use crate::protocol::{DEVICE_ID_APEX4, DEVICE_ID_VADER4, XINPUT_PREFIX};
 
     struct MockXInputPipe {
         tx_log: Vec<Vec<u8>>,
         rx_queue: VecDeque<[u8; RESPONSE_LEN]>,
+        device_id: u8,
+        config_packages: usize,
     }
 
     impl MockXInputPipe {
@@ -454,6 +555,16 @@ mod tests {
             Self {
                 tx_log: Vec::new(),
                 rx_queue: VecDeque::new(),
+                device_id: DEVICE_ID_VADER4,
+                config_packages: V31_READ_PACKAGES,
+            }
+        }
+
+        fn apex4() -> Self {
+            Self {
+                device_id: DEVICE_ID_APEX4,
+                config_packages: V30_PACKAGES,
+                ..Self::new()
             }
         }
 
@@ -474,10 +585,10 @@ mod tests {
             match sub {
                 16 => self.push_resp(
                     16,
-                    &[DEVICE_ID_VADER4, 0xAA, 0xBB, 0xCC, 0xDD, 0x59, 0x69, 100, 1, 1, 1, 2],
+                    &[self.device_id, 0xAA, 0xBB, 0xCC, 0xDD, 0x59, 0x69, 100, 1, 1, 1, 2],
                 ),
                 33 => {
-                    for idx in 0..V31_READ_PACKAGES as u8 {
+                    for idx in 0..self.config_packages as u8 {
                         let mut p = [idx; 11];
                         p[0] = idx;
                         self.push_resp(34, &p);
@@ -497,7 +608,10 @@ mod tests {
                 80 => match cmd[2] {
                     2 => self.push_resp(80, &[2, 0x00, 0x2A, cmd[3]]),
                     3 => self.push_resp(80, &[3, 1]),
-                    5 => self.push_resp(80, &[5, 0]),
+                    5 => {
+                        let ok = if self.device_id == DEVICE_ID_APEX4 { 1 } else { 0 };
+                        self.push_resp(80, &[5, ok]);
+                    }
                     7 => self.push_resp(80, &[7, 1, 0, 0, 15, 1, 2, 3, 14, 0, 1]),
                     _ => {}
                 },
@@ -559,5 +673,51 @@ mod tests {
             .expect("write_global_settings");
         assert!(session.pipe.tx_log.iter().any(|p| p[1] == 80 && p[2] == 10 && p[3] == 2));
         assert!(session.pipe.tx_log.iter().any(|p| p[1] == 48 && p[2] == 5 && p[3] == 15));
+    }
+
+    #[test]
+    fn xinput_session_handles_apex4_v30_layout() {
+        let pipe = MockXInputPipe::apex4();
+        let mut session = XInputSession::new(pipe, Some("Flydigi APEX 4".into()));
+
+        let info = session.device_info().expect("device_info");
+        assert_eq!(info.model, "Flydigi Apex 4 (DeviceId 84)");
+
+        let blob = session.read_raw_slot(Slot::Slot1).expect("read_raw_slot");
+        assert_eq!(blob.bytes.len(), V30_CONFIG_LEN);
+        assert!(blob.is_v30());
+
+        session
+            .write_raw_slot(Slot::Slot1, &blob)
+            .expect("write_raw_slot");
+        let start_pkt = session
+            .pipe
+            .tx_log
+            .iter()
+            .find(|p| p[1] == 37)
+            .expect("start write packet");
+        assert_eq!(start_pkt[2], V30_PACKAGES as u8);
+        let chunks_sent = session.pipe.tx_log.iter().filter(|p| p[1] == 36).count();
+        assert_eq!(chunks_sent, V30_PACKAGES);
+
+        // A V3.1-sized profile must never be written to a V3.0 controller.
+        let v31 = RawFlashBlob::new(vec![0u8; V31_CONFIG_READ_LEN]);
+        assert!(session.write_raw_slot(Slot::Slot1, &v31).is_err());
+
+        // Mock reports Slot 3 active; touching Slot 1 must switch back to it (idx 2).
+        let switch_backs = session
+            .pipe
+            .tx_log
+            .iter()
+            .filter(|p| p[1] == 80 && p[2] == 5 && p[3] == 2)
+            .count();
+        assert_eq!(switch_backs, 2, "one switch-back after the read, one after the write");
+
+        // Apex 4 acknowledges a successful switch with status 1.
+        session.set_active_slot(Slot::Slot4).expect("set_active_slot");
+        assert_eq!(session.device_info().unwrap().active_slot, Slot::Slot4);
+
+        assert_eq!(session.read_global_settings().expect("read"), None);
+        assert!(session.pipe.tx_log.iter().all(|p| !(p[1] == 80 && p[2] == 7)));
     }
 }

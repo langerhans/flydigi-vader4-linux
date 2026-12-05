@@ -2,6 +2,8 @@
 
 A Linux-first, cross-platform Flydigi Vader 4 Pro onboard memory configurator (`vader4ctl` CLI + `vader4-gui`) for **wired USB** connections (XInput & DInput).
 
+> **Flydigi Apex 4:** Also supported in **wired XInput mode** (USB serial `Flydigi APEX 4`, `DeviceId 84`). The Apex 4 uses a shorter `790`-byte (V3.0) profile layout, which `vader4ctl` detects automatically. Global settings (`vader4ctl global`) are not available on the Apex 4, and wired DInput mode is not yet mapped for it.
+
 Unlike host-side remappers (`input-remapper`, Steam Input), `vader4ctl` reads and writes the Vader 4 Pro's **4 onboard flash profiles** directly so button mappings, stick/trigger tuning, hardware macros, gyro-to-stick, RGB lighting, rumble strength, and global settings run directly on the controller across Linux machines without any background daemon.
 
 > **Disclaimer:** Unofficial community tool for Linux and cross-platform interoperability — **100% written by an AI agent** (with human direction and live hardware testing). Not affiliated with, endorsed by, or supported by Flydigi. Review the code and always keep slot backups before writing to onboard flash.
@@ -23,6 +25,7 @@ Unlike host-side remappers (`input-remapper`, Steam Input), `vader4ctl` reads an
 
 - **Firmware/OTA Command Firewall:** `frame::validate_safe_command` blocks all MCU bootloader, OTA upgrade, restart, and hardware ID overwrite opcodes before any packet reaches USB.
 - **Backup Before Write:** `apply` (CLI & GUI) automatically reads and saves the existing slot archive (`840`B config + `500`B `NewLedConfig`) before overwriting flash.
+- **Minimal Writes:** `apply`, `map`, and the GUI only re-encode the profile sections you changed; every other byte of the slot (including settings the profile model cannot represent) is written back exactly as read.
 - **Dry-Run & Validation:** Validate and inspect encoded bytes before touching controller memory.
 
 ## Wired Modes: Linux vs. Windows
