@@ -363,3 +363,20 @@ Apex 4 differences from Vader 4 Pro, verified live:
   afterwards.
 - **`SwitchConfig` (`A5 50 05 <cfgId>`) reports success as `[17] == 1`**, not `0`.
 
+LED handling (from Flydigi Space Station 4.2.0.9, `Flydigi.ControllerSdk.dll` /
+`Flydigi.SharedResources.dll`, static analysis only):
+- `MappingConfigParserV30.ParseConfigToArray` copies the legacy LED block (`3..13`, `OldLedConfig`)
+  back **verbatim** from what it read; Space Station never re-encodes it. Rewriting it (for example
+  as mode `6` with a colour) leaves an Apex 4 showing a static colour. `vader4-core` therefore leaves
+  bytes `3..13` untouched whenever the slot has a `NewLedConfig` payload.
+- `NewLedConfig` (`RgbConfigParserV30`): `[0..2]` version, `[2]` ClickFeedback (`1` = on),
+  `[3]` LoopStart, `[4]` LoopEnd, `[5]` LoopTime, `[6]` Brightness, `[7]` RgbNum, `[8]` LedMode,
+  `[9]` GripSync (`1` = on), groups of `RgbNum × RGB` from `[20]`.
+- `LedType` enum: `1` Flow, `2` Breath, `3` Gradient, `4` Feedback, `5` On, `6` Close, `7` Default.
+- **Lights off** (`SpaceStationService` `ControllerDataMapper.ConvertLedConfigToBean`, Close
+  defaults from `GetDefaultLedConfigsByDevice`): LedMode `6`, LoopEnd `0`, LoopTime `1`,
+  ClickFeedback `0`, and **every active LED unit black** (first `RgbNum` units of each group).
+  Mode `6` with the colours left in place keeps the Apex 4 lit in that colour. Verified on an
+  Apex 4: lights fully off. Units beyond `RgbNum` are never written by Space Station.
+- On (static) also uses LoopEnd `0`.
+

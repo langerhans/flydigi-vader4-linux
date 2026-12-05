@@ -91,8 +91,16 @@ impl Vader4Codec {
             buf[2] = V31_READ_PACKAGES as u8;
         }
 
-        // Legacy LED block [3..13]
-        encode_legacy_led(&profile.lighting, &mut buf[3..13]);
+        // Legacy LED block [3..13]. Flydigi Space Station never re-encodes this block for
+        // controllers with a `NewLedConfig` payload: it copies the bytes it read back verbatim
+        // (`OldLedConfig`) and only edits the NewLED block. Rewriting it here leaves an Apex 4
+        // stuck on a static colour, so only encode it when there is no NewLED payload.
+        let base_has_new_led = base
+            .and_then(|b| b.led_bytes.as_deref())
+            .is_some_and(|led| led.len() == NEW_LED_LEN);
+        if !base_has_new_led {
+            encode_legacy_led(&profile.lighting, &mut buf[3..13]);
+        }
 
         // Key mapping block [13..109] + record macro -> trigger button map
         let mut macro_trigger_btn: std::collections::HashMap<u8, u8> =
@@ -1030,12 +1038,32 @@ fn encode_new_led(lighting: &LightingConfig, dst: &mut [u8], preserve_hdr: bool)
     dst[5] = lighting.speed;
     dst[6] = lighting.brightness;
     dst[8] = led_mode_to_wire(lighting.mode);
+
+    // Mirrors Space Station's `ControllerDataMapper.ConvertLedConfigToBean`:
+    // - `Close` (off) paints every active LED black with LoopEnd 0 and LoopTime 1. Mode 6
+    //   alone is not enough: the controller keeps showing the stored colours.
+    // - `On` (static) also uses LoopEnd 0.
+    // - Only the first `RgbNum` units of each group are real LEDs; the rest are left as-is.
+    let color = match lighting.mode {
+        LedMode::Off => {
+            dst[2] = 0; // ClickFeedback
+            dst[4] = 0; // LoopEnd
+            dst[5] = 1; // LoopTime
+            RgbColor { r: 0, g: 0, b: 0 }
+        }
+        LedMode::Static => {
+            dst[4] = 0;
+            lighting.color
+        }
+        _ => lighting.color,
+    };
+    let units = usize::from(dst[7]).clamp(1, 10);
     for group in 0..16 {
-        for unit in 0..10 {
+        for unit in 0..units {
             let off = 20 + (group * 10 + unit) * 3;
-            dst[off] = lighting.color.r;
-            dst[off + 1] = lighting.color.g;
-            dst[off + 2] = lighting.color.b;
+            dst[off] = color.r;
+            dst[off + 1] = color.g;
+            dst[off + 2] = color.b;
         }
     }
 }
@@ -1517,6 +1545,41 @@ mod tests {
         assert!(!changed.is_empty());
         assert!(changed.iter().all(|i| (770..786).contains(i)), "{changed:?}");
         assert_eq!(out.led_bytes, base.led_bytes);
+    }
+
+    #[test]
+    fn lights_off_only_touches_new_led_block() {
+        let codec = Vader4Codec;
+        let base = apex4_racing_slot();
+        let mut profile = codec.decode_profile(&base).expect("decode");
+        profile.lighting.mode = LedMode::Off;
+        let out = codec.encode_profile_onto(&profile, Some(&base)).expect("encode");
+
+        // Config bytes (including the legacy LED block [3..13]) stay untouched.
+        assert_eq!(out.bytes, base.bytes);
+
+        // Byte pattern Space Station writes for `Close`, verified to turn an Apex 4's lights off.
+        let led = out.led_bytes.as_ref().expect("led");
+        let base_led = base.led_bytes.as_ref().expect("base led");
+        assert_eq!(led[8], 6, "LedMode = Close");
+        assert_eq!(led[4], 0, "LoopEnd");
+        assert_eq!(led[5], 1, "LoopTime");
+        let rgb_num = usize::from(led[7]);
+        for group in 0..16 {
+            for unit in 0..10 {
+                let off = 20 + (group * 10 + unit) * 3;
+                if unit < rgb_num {
+                    assert_eq!(&led[off..off + 3], &[0, 0, 0], "group {group} unit {unit}");
+                } else {
+                    assert_eq!(&led[off..off + 3], &base_led[off..off + 3], "unused unit kept");
+                }
+            }
+        }
+
+        // Re-encoding the decoded result is stable.
+        let decoded = codec.decode_profile(&out).expect("decode off");
+        assert_eq!(decoded.lighting.mode, LedMode::Off);
+        assert_eq!(codec.encode_profile_onto(&decoded, Some(&out)).expect("re-encode"), out);
     }
 
     #[test]
