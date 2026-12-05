@@ -7,7 +7,6 @@ active_slot = 1
 polling_rate_hz = 1000
 sleep_timeout_min = 15
 swap_ab_xy = false
-dpad_8way = true
 
 [buttons]
 [[buttons.mappings]]
@@ -65,12 +64,8 @@ curve = [
 ]
 
 [triggers.left]
-mode = "analog"
 inner_deadzone = 2
 outer_deadzone = 100
-hair_trigger_point = 15
-vibration_mode = "off"
-vibration_strength = 0
 curve = [
   { x = 0, y = 0 },
   { x = 50, y = 50 },
@@ -78,17 +73,20 @@ curve = [
 ]
 
 [triggers.right]
-mode = "hair_trigger"
 inner_deadzone = 2
 outer_deadzone = 100
-hair_trigger_point = 10
-vibration_mode = "off"
-vibration_strength = 0
 curve = [
   { x = 0, y = 0 },
   { x = 50, y = 50 },
   { x = 100, y = 100 },
 ]
+
+# Force-feedback trigger effect (Apex 4). Modes: normal, race, sniper, recoil, lock, vibration.
+# Values are the raw bytes Flydigi Space Station stores (0..=255).
+[triggers.right.force_feedback]
+mode = "race"
+start = 0
+resistance = 30
 
 [macros]
 [[macros.definitions]]

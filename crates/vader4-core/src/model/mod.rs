@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 use crate::{Error, Result};
 
 pub use basic::BasicConfig;
-pub use buttons::{ButtonAction, ButtonMapping, ButtonsConfig, MouseButton, PhysicalButton, TurboConfig};
+pub use buttons::{
+    ButtonAction, ButtonMapping, ButtonsConfig, MouseButton, PhysicalButton, TurboConfig, TurboMode,
+};
 pub use gyro::{GyroActivation, GyroConfig, GyroOutputMode};
 pub use lighting::{LedMode, LightingConfig, RgbColor, RumbleConfig};
 pub use macros::{MacroDefinition, MacroStep, MacroTriggerMode, MacrosConfig};
 pub use sticks::{CircularityMode, CurvePoint, StickConfig, SticksConfig};
-pub use triggers::{TriggerConfig, TriggerMode, TriggerVibrationMode, TriggersConfig};
+pub use triggers::{ForceFeedback, TriggerConfig, TriggersConfig};
 
 /// Supported onboard profile slots (1..=4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

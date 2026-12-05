@@ -5,7 +5,7 @@ use eframe::egui;
 use vader4_core::model::{
     ButtonAction, ButtonMapping, CurvePoint, GyroActivation, GyroOutputMode, LedMode,
     MacroDefinition, MacroStep, MacroTriggerMode, MouseButton, PhysicalButton, Profile, Slot,
-    TriggerConfig, TriggerMode, TriggerVibrationMode, TurboConfig,
+    ForceFeedback, TriggerConfig, TurboConfig, TurboMode,
 };
 use vader4_core::profile::{load_from_path, save_to_path};
 use vader4_core::protocol::codec::{ProfileCodec, Vader4Codec};
@@ -13,7 +13,7 @@ use vader4_core::protocol::{GlobalSettings, RawFlashBlob};
 use vader4_core::transport::usb::WiredUsbTransport;
 use vader4_core::transport::{ControllerTransport, MockTransport};
 
-const ALL_BUTTONS: [PhysicalButton; 23] = [
+const ALL_BUTTONS: [PhysicalButton; 24] = [
     PhysicalButton::A,
     PhysicalButton::B,
     PhysicalButton::X,
@@ -37,6 +37,7 @@ const ALL_BUTTONS: [PhysicalButton; 23] = [
     PhysicalButton::M2,
     PhysicalButton::M3,
     PhysicalButton::M4,
+    PhysicalButton::Menu,
 ];
 
 const ALL_MOUSE_BUTTONS: [MouseButton; 5] = [
@@ -447,7 +448,6 @@ impl Vader4App {
             egui::Slider::new(&mut self.profile.basic.sleep_timeout_min, 0..=120)
                 .text("Sleep timeout (min)"),
         );
-        ui.checkbox(&mut self.profile.basic.dpad_8way, "8-Way D-Pad");
 
         ui.separator();
         ui.heading("Controller Global Settings (`FuncSetConfig`)");
@@ -634,6 +634,7 @@ impl Vader4App {
                             Some(TurboConfig {
                                 enabled: true,
                                 rate_hz: 10,
+                                mode: TurboMode::Hold,
                             })
                         } else {
                             None
@@ -641,7 +642,9 @@ impl Vader4App {
                     }
                     if let Some(turbo) = &mut mapping.turbo {
                         if turbo.enabled {
-                            ui.add(egui::Slider::new(&mut turbo.rate_hz, 1..=30).text("Hz"));
+                            ui.add(egui::Slider::new(&mut turbo.rate_hz, 1..=254).text("Rate"));
+                            ui.selectable_value(&mut turbo.mode, TurboMode::Hold, "Hold");
+                            ui.selectable_value(&mut turbo.mode, TurboMode::Toggle, "Toggle");
                         }
                     }
 
@@ -891,6 +894,7 @@ impl Vader4App {
             }
         });
 
+        ui.checkbox(&mut self.profile.gyro.racing_mode, "Racing mode (instead of FPS)");
         ui.add(
             egui::Slider::new(&mut self.profile.gyro.sensitivity_x, 1..=200)
                 .text("Sensitivity X"),
@@ -979,10 +983,6 @@ fn button_combo(
 }
 
 fn render_single_trigger(ui: &mut egui::Ui, trig: &mut TriggerConfig) {
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut trig.mode, TriggerMode::Analog, "Analog");
-        ui.selectable_value(&mut trig.mode, TriggerMode::HairTrigger, "Hair Trigger");
-    });
     let max_inner = trig.outer_deadzone.saturating_sub(1);
     ui.add(
         egui::Slider::new(&mut trig.inner_deadzone, 0..=max_inner.min(50))
@@ -992,28 +992,84 @@ fn render_single_trigger(ui: &mut egui::Ui, trig: &mut TriggerConfig) {
     ui.add(
         egui::Slider::new(&mut trig.outer_deadzone, min_outer..=100).text("Outer Deadzone %"),
     );
-    ui.add(
-        egui::Slider::new(&mut trig.hair_trigger_point, 1..=100).text("Hair Trigger Point %"),
-    );
-    ui.horizontal(|ui| {
-        ui.label("Vibration:");
-        ui.selectable_value(&mut trig.vibration_mode, TriggerVibrationMode::Off, "Off");
-        ui.selectable_value(
-            &mut trig.vibration_mode,
-            TriggerVibrationMode::SyncGrip,
-            "SyncGrip",
-        );
-        ui.selectable_value(
-            &mut trig.vibration_mode,
-            TriggerVibrationMode::Independent,
-            "Independent",
-        );
-    });
-    ui.add(
-        egui::Slider::new(&mut trig.vibration_strength, 0..=100).text("Trigger Vibration %"),
-    );
+    render_force_feedback(ui, &mut trig.force_feedback);
     edit_curve_controls(ui, &mut trig.curve);
     draw_curve_preview(ui, &trig.curve);
+}
+
+/// Force-feedback trigger effect editor (Apex 4). Values are raw `0..=255` bytes.
+fn render_force_feedback(ui: &mut egui::Ui, ff: &mut ForceFeedback) {
+    let mut kind = ff.wire_mode();
+    let prev = kind;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Force feedback:");
+        for (value, label) in [
+            (0, "Normal"),
+            (1, "Race"),
+            (2, "Sniper"),
+            (3, "Recoil"),
+            (4, "Lock"),
+            (5, "Vibration"),
+        ] {
+            ui.selectable_value(&mut kind, value, label);
+        }
+    });
+    if kind != prev {
+        // Defaults taken from the Apex 4 factory profiles.
+        *ff = match kind {
+            1 => ForceFeedback::Race { start: 0, resistance: 30 },
+            2 => ForceFeedback::Sniper {
+                start: 0,
+                press_level: 1,
+                vibration_level: 50,
+                vibration_frequency: 15,
+                match_start: 1,
+            },
+            3 => ForceFeedback::Recoil { start: 50, end: 30, resistance: 1, match_start: 1 },
+            4 => ForceFeedback::Lock { start: 50 },
+            5 => ForceFeedback::Vibration { stroke: 0, frequency: 15 },
+            _ => ForceFeedback::Normal,
+        };
+    }
+    let slider = |ui: &mut egui::Ui, v: &mut u8, label: &str| {
+        ui.add(egui::Slider::new(v, 0..=255).text(label));
+    };
+    match ff {
+        ForceFeedback::Normal => {}
+        ForceFeedback::Race { start, resistance } => {
+            slider(ui, start, "Start");
+            slider(ui, resistance, "Resistance");
+        }
+        ForceFeedback::Sniper {
+            start,
+            press_level,
+            vibration_level,
+            vibration_frequency,
+            match_start,
+        } => {
+            slider(ui, start, "Start");
+            slider(ui, press_level, "Press level");
+            slider(ui, vibration_level, "Vibration level");
+            slider(ui, vibration_frequency, "Vibration frequency");
+            slider(ui, match_start, "Match start");
+        }
+        ForceFeedback::Recoil {
+            start,
+            end,
+            resistance,
+            match_start,
+        } => {
+            slider(ui, start, "Start");
+            slider(ui, end, "End");
+            slider(ui, resistance, "Resistance");
+            slider(ui, match_start, "Match start");
+        }
+        ForceFeedback::Lock { start } => slider(ui, start, "Start"),
+        ForceFeedback::Vibration { stroke, frequency } => {
+            slider(ui, stroke, "Stroke");
+            slider(ui, frequency, "Frequency");
+        }
+    }
 }
 
 fn edit_curve_controls(ui: &mut egui::Ui, curve: &mut Vec<CurvePoint>) {

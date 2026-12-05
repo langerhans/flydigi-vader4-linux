@@ -35,6 +35,9 @@ pub struct GyroConfig {
     pub invert_x: bool,
     pub invert_y: bool,
     pub curve: Vec<CurvePoint>,
+    /// `MotionMapping.UseMode`: `false` = FPS (0), `true` = racing (1).
+    #[serde(default)]
+    pub racing_mode: bool,
 }
 
 impl Default for GyroConfig {
@@ -54,6 +57,7 @@ impl Default for GyroConfig {
                 CurvePoint { x: 50, y: 50 },
                 CurvePoint { x: 100, y: 100 },
             ],
+            racing_mode: false,
         }
     }
 }

@@ -32,6 +32,7 @@ pub enum PhysicalButton {
     M2,
     M3,
     M4,
+    Menu,
 }
 
 impl PhysicalButton {
@@ -61,6 +62,7 @@ impl PhysicalButton {
             "m2" => Ok(Self::M2),
             "m3" => Ok(Self::M3),
             "m4" => Ok(Self::M4),
+            "menu" => Ok(Self::Menu),
             other => Err(Error::Validation(format!("unknown physical button '{other}'"))),
         }
     }
@@ -90,11 +92,25 @@ pub enum ButtonAction {
     Combo { buttons: Vec<PhysicalButton> },
 }
 
+/// When turbo fires (`KeyMapTypeContinuous.EnableType`: Press = 1, Click = 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurboMode {
+    /// Repeats while the button is held.
+    #[default]
+    Hold,
+    /// A press toggles repeating on or off.
+    Toggle,
+}
+
 /// Optional turbo/rapid-fire configuration per button mapping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurboConfig {
     pub enabled: bool,
+    /// Raw turbo frequency byte as stored by the controller (`1..=254`).
     pub rate_hz: u8,
+    #[serde(default)]
+    pub mode: TurboMode,
 }
 
 /// Single button remap entry.
@@ -145,9 +161,9 @@ impl ButtonsConfig {
                 _ => {}
             }
             if let Some(turbo) = &mapping.turbo {
-                if turbo.enabled && !(1..=30).contains(&turbo.rate_hz) {
+                if turbo.enabled && !(1..=254).contains(&turbo.rate_hz) {
                     return Err(Error::Validation(format!(
-                        "turbo rate_hz {} on {:?} must be 1..=30",
+                        "turbo rate_hz {} on {:?} must be 1..=254",
                         turbo.rate_hz, mapping.physical
                     )));
                 }

@@ -10,7 +10,6 @@ pub struct BasicConfig {
     pub polling_rate_hz: u16,
     pub sleep_timeout_min: u8,
     pub swap_ab_xy: bool,
-    pub dpad_8way: bool,
 }
 
 impl Default for BasicConfig {
@@ -20,7 +19,6 @@ impl Default for BasicConfig {
             polling_rate_hz: 1000,
             sleep_timeout_min: 15,
             swap_ab_xy: false,
-            dpad_8way: true,
         }
     }
 }

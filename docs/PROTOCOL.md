@@ -229,7 +229,7 @@ All multi-byte fields use little-endian byte order **except** `ConfigRandom` (`2
 | `145..154` | 9 | `Motor` (Rumble) | `[MainSwitch(0=on,1=off), L.Type, L.Min, L.Max, L.Scale, R.Type, R.Min, R.Max, R.Scale]` (factory `[0, 0, 94, 255, 50, 0, 125, 255, 50]`; `Min/Max` are PWM bounds, `Scale` is `0..=100%`) |
 | `154..183` | 29 | `TriggerMotor` | `[MainSwitch(0=on,1=off)]` + 4 × 7B: `L.LineGear`, `L.MicrGear`, `R.LineGear`, `R.MicrGear` (`[Type, Min, Max, Filter, Vibrlimit, Scale, TimeLimit]`; factory `LineGear [1,30,80,5,1,50,0]`, `MicrGear [255,40,120,5,0,50,0]`) |
 | `183..185` | 2 | `LunpanMapping` | `[Type, Rev]` |
-| `185..225` | 40 | `AutoTrigger` | L (`185..205`), R (`205..225`): `[Mode, Vib.Type, Vib.MinFilter, Vib.Scale, Vib.Params[5], MixedBorder, MixedParams[10]]` |
+| `185..225` | 40 | `AutoTrigger` (force trigger) | L (`185..205`), R (`205..225`): `[AdapterType, VibFlag, Bind.Filter, Bind.Scale, Bind.Param[5], MixedBorder, Param[10]]` — see §4.2 |
 | `225..227` | 2 | `ConfigRandom` | `u16` big-endian `(data[225] << 8) | data[226]` |
 | `227..230` | 3 | Reserved | `ConfigRevNum = 3` (`0xFF`) |
 | `230..768` | 538 | `MacroGPBean` | `[count (0..5), offset0..offset4, macro_0..macro_{n-1}]`, padded with `0xFF` |
@@ -243,10 +243,11 @@ All multi-byte fields use little-endian byte order **except** `ConfigRandom` (`2
 ### 4.1 `GamePadKey` Indices (`KeyMapping`, Bytes `13..109`)
 
 Each of the `32` physical key slots (`i = 0..31`) occupies `3` bytes (`[targetKeyId, turboType, turboRate]`):
+- Space Station writes: self `[FF, FF, FF]`, remap `[target, 0, 0]`, turbo `[target, EnableType, Freq]`, macro `[32, FF, FF]`, keyboard/host `[254, FF, FF]` (`MappingConfigParserV30.ParseKeyConfigToArray`). Factory slots hold `[FF, 0, 0]`.
 - `targetKeyId == 255 (0xFF)` (or `>= 32`, other than `32` / `254`): default self-mapping (`i -> i`).
 - `targetKeyId == 32 (0x20)`: trigger onboard hardware macro bound to physical key `i`.
 - `targetKeyId == 254 (0xFE)`: suppress native gamepad event (used when host software emulates keyboard/mouse output).
-- `turboType`: `0` / `1` = hold turbo, `2` = click/toggle turbo; `turboRate`: `0` = turbo disabled, `> 0` = turbo frequency.
+- Turbo only when `turboType` is `1` (Press / hold) or `2` (Click / toggle) and `turboRate` is `1..=254`; `[FF, FF, FF]` is a plain self-mapping, not turbo.
 
 Physical keys present on Vader 4 Pro (`KeyOwnSetsDic[85]`):
 
@@ -275,7 +276,14 @@ Physical keys present on Vader 4 Pro (`KeyOwnSetsDic[85]`):
 - Trigger curves (`123..137`) use full **`0..=255`** range (`0`..`255`, factory `[0, 0, 0, 0, 255, 255, 255]`).
 - Each curve header (`7` bytes in main config) is `[Type, Zero, Point0_X, Point0_Y, Point1_X, Point1_Y, End]`.
 - Extended `JoyMapping` extra block (`12` bytes per stick at `790..802` L, `802..814` R) stores `[Type, Points[9], RoundType, Edge]`, where factory `Points[9]` defaults to the sensitivity multiplier ramp `[50, 62, 75, 87, 100, 112, 125, 137, 150]`.
-- Trigger `AutoTrigger.Mode` (`185` L / `205` R): `0 = NONE`, `1 = TRAVEL`, `2 = VIBRATION`, `3 = BREAK`.
+- Force-trigger block (`185` L / `205` R), from `ControllerRepository.SaveTriggerAdapterConfig` and verified against Apex 4 factory slots. `AdapterTriggerType`: `0` Normal, `1` Race, `2` Sniper, `3` Recoil, `4` Lock, `5` Vibration. `[+1]` is `2` only for Vibration. Params at `[+10..+15]`:
+  - Normal `[0,0,0,0,0]`; Race `[Start, Resistance, 0, 0, 0]`; Sniper `[Start, PressLevel, VibLevel, VibFreq, MatchStart]`; Recoil `[Start, End, Resistance, 0, MatchStart]`; Lock `[Start, 255, 1, 0, 0]`; Vibration `[Stroke, Freq, 1, 90, 0]` with Bind.Param `[Stroke, 1, 1, Freq, 0]`.
+  - Bind (`[+2..+9]`, factory `[10, 10, 100, 1, 255, 70, 0]`), MixedBorder and `Param[5..10]` are never written by Space Station. (An older note in this file listed `NONE/TRAVEL/VIBRATION/BREAK`; that is wrong.)
+- Trigger curve Type byte (`123`, `130`) and stick `SensitivityType` (`109`, `116`: Default/Quick/Slow/Custom) are kept as read.
+- Grip rumble (`145..154`): `[Main, L.Enable, L.Min, L.Max, L.Scale, R.Enable, R.Min, R.Max, R.Scale]`, switches `0` = on, `255` = off. Apex 4 factory `[0,0,60,160,60,0,80,160,60]`.
+- Motion (`137..145`): `[MapType, EnableKey0, EnableType (Click 0 / Press 1), DeadZone, Sens, Sens, UseMode (FPS 0 / Racing 1), EnableKey1]`.
+- `LunpanMapping` (`183..185`) is copied through unchanged by Space Station.
+- Profile name: UTF-16LE in `770..790` (up to 10 units).
 
 ### 4.3 Gyro / Motion & Macro Record Encoding
 
@@ -287,7 +295,8 @@ Physical keys present on Vader 4 Pro (`KeyOwnSetsDic[85]`):
 - **Onboard Macros (`230..768`):**
   - Header (`6` bytes): `[count (1..=5), offset[0..5]]`. For macro `i`, data starts at relative offset `6 + offset[i] * 4` (`offset[0]` is `0`).
   - Per-macro header (`4` bytes): `[Btn (trigger key ID), Count_l, Count_h, TriggerType]`.
-  - Step entry (`4` bytes each): `[time_lo, time_hi, Btn (GamePadKey or 160..168 stick dir), State]`. (**Quirk 2:** check `* 8` decode vs `/ 10` encode against live firmware.)
+  - Step entry (`4` bytes each): `[time_lo, time_hi, Btn (GamePadKey or 160..168 stick dir), Event]`. **Time is a running total** in 10 ms ticks (`t += Duration / 10`, `ParseMacroConfigToArray`), not a per-step delay. `Event`: Release 0, Press 1, LeftJoystick 2, RightJoystick 3, Hold 5.
+  - Macro header `Type` is `MacroEnableType`: None 0, Once 1, Press 2 (repeat while held), Click 3 (toggle). Count is a little-endian `u16`. At most 128 actions across all macros.
 
 ---
 
