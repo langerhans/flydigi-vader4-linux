@@ -15,6 +15,21 @@ use crate::{Error, Result};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 const QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
+const QUERY_ATTEMPTS: usize = 3;
+
+/// Opt-in timing trace for transport debugging (`VADER4_TRACE=1`).
+fn trace(msg: impl FnOnce() -> String) {
+    if std::env::var_os("VADER4_TRACE").is_some() {
+        eprintln!("[trace {:?}] {}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() % 100_000)
+            .unwrap_or(0), msg());
+    }
+}
+#[cfg(not(test))]
+const DONGLE_READY_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const DONGLE_READY_TIMEOUT: Duration = Duration::from_millis(200);
 const TRANSFER_TIMEOUT: Duration = Duration::from_millis(3000);
 const CHUNK_ACK_TIMEOUT: Duration = Duration::from_millis(400);
 #[cfg(not(test))]
@@ -39,6 +54,13 @@ pub struct XInputSession<P: XInputPipe> {
     last_written_slot: Slot,
     /// `true` for controllers using the shorter V3.0 (`790` B) config layout (Apex 4).
     v30_layout: bool,
+    /// Connected through the 2.4 GHz dongle (`"Flydigi VADER3"`).
+    via_dongle: bool,
+    /// The controller identified itself as a supported model. Through the dongle this is only
+    /// known after `GamePadInfo`; profile and settings writes are refused until then.
+    known_model: bool,
+    /// User opted in to profile writes through the dongle.
+    wireless_writes: bool,
 }
 
 impl<P: XInputPipe> XInputSession<P> {
@@ -46,61 +68,74 @@ impl<P: XInputPipe> XInputSession<P> {
     pub fn new(pipe: P, serial: Option<String>) -> Self {
         let model = crate::protocol::model_name_from_serial(serial.as_deref()).to_string();
         let v30_layout = serial.as_deref().is_some_and(is_apex4_xinput_serial);
+        let via_dongle = serial
+            .as_deref()
+            .is_some_and(crate::protocol::is_dongle_xinput_serial);
         let mut session = Self {
             pipe,
             info: DeviceInfo {
                 model,
                 firmware_version: "unknown".to_string(),
                 active_slot: Slot::Slot1,
-                mode: ConnectionMode::WiredXInput,
+                mode: if via_dongle {
+                    ConnectionMode::WirelessDongle
+                } else {
+                    ConnectionMode::WiredXInput
+                },
                 serial,
                 vid: VID_XINPUT,
                 pid: PID_XINPUT,
             },
             last_written_slot: Slot::Slot1,
             v30_layout,
+            via_dongle,
+            known_model: !via_dongle,
+            wireless_writes: false,
         };
         session.query_device_metadata();
         session
     }
 
     fn query_device_metadata(&mut self) {
-        if self.send_safe(&xinput::cmd_gamepad_info()).is_ok() {
-            let deadline = Instant::now() + QUERY_TIMEOUT;
-            while Instant::now() < deadline {
-                if let Ok(Some(resp)) = self.read_packet() {
-                    if let xinput::XInputResponse::GamePadInfo {
-                        device_id,
-                        fw_major,
-                        fw_minor,
-                        active_slot_idx,
-                        ..
-                    } = resp
-                    {
-                        self.info.firmware_version = format!(
-                            "{}.{}.{}.{}",
-                            fw_minor >> 4,
-                            fw_minor & 0x0F,
-                            fw_major >> 4,
-                            fw_major & 0x0F
-                        );
-                        let is_apex4 = is_apex4_device_id(device_id)
-                            || self.info.serial.as_deref().is_some_and(is_apex4_xinput_serial);
-                        self.v30_layout = is_apex4;
-                        if is_apex4 {
-                            self.info.model = format!("Flydigi Apex 4 (DeviceId {device_id})");
-                        } else if !is_vader4_device_id(device_id) {
-                            self.info.model =
-                                format!("Flydigi Controller (DeviceId {device_id})");
-                        }
-                        if let Ok(slot) = Slot::try_from(active_slot_idx.saturating_add(1)) {
-                            self.info.active_slot = slot;
-                            self.last_written_slot = slot;
-                        }
-                        break;
-                    }
-                }
+        let info = self.request(&xinput::cmd_gamepad_info(), |resp| match *resp {
+            xinput::XInputResponse::GamePadInfo {
+                device_id,
+                fw_major,
+                fw_minor,
+                active_slot_idx,
+                ..
+            } => Some((device_id, fw_major, fw_minor, active_slot_idx)),
+            _ => None,
+        });
+        let Ok(Some((device_id, fw_major, fw_minor, active_slot_idx))) = info else {
+            return;
+        };
+        self.info.firmware_version = format!(
+            "{}.{}.{}.{}",
+            fw_minor >> 4,
+            fw_minor & 0x0F,
+            fw_major >> 4,
+            fw_major & 0x0F
+        );
+        let is_apex4 = is_apex4_device_id(device_id)
+            || self.info.serial.as_deref().is_some_and(is_apex4_xinput_serial);
+        self.v30_layout = is_apex4;
+        let suffix = if self.via_dongle { ", via dongle" } else { "" };
+        if is_apex4 {
+            self.info.model = format!("Flydigi Apex 4 (DeviceId {device_id}{suffix})");
+        } else if is_vader4_device_id(device_id) {
+            if self.via_dongle {
+                self.info.model = format!("Flydigi Vader 4 Pro (DeviceId {device_id}{suffix})");
             }
+        } else {
+            self.info.model = format!("Flydigi Controller (DeviceId {device_id}{suffix})");
+        }
+        if self.via_dongle {
+            self.known_model = is_apex4 || is_vader4_device_id(device_id);
+        }
+        if let Ok(slot) = Slot::try_from(active_slot_idx.saturating_add(1)) {
+            self.info.active_slot = slot;
+            self.last_written_slot = slot;
         }
     }
 
@@ -111,6 +146,27 @@ impl<P: XInputPipe> XInputSession<P> {
         } else {
             (V31_READ_PACKAGES, V31_WRITE_PACKAGES)
         }
+    }
+
+    /// Sends an idempotent query and waits for a matching reply, re-sending up to
+    /// [`QUERY_ATTEMPTS`] times. Over the 2.4 GHz dongle a command occasionally gets no reply.
+    fn request<R>(
+        &mut self,
+        packet: &[u8],
+        mut pick: impl FnMut(&xinput::XInputResponse) -> Option<R>,
+    ) -> Result<Option<R>> {
+        for _ in 0..QUERY_ATTEMPTS {
+            self.send_safe(packet)?;
+            let deadline = Instant::now() + QUERY_TIMEOUT;
+            while Instant::now() < deadline {
+                if let Some(resp) = self.read_packet()? {
+                    if let Some(r) = pick(&resp) {
+                        return Ok(Some(r));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn send_safe(&mut self, packet: &[u8]) -> Result<()> {
@@ -142,6 +198,23 @@ impl<P: XInputPipe> XInputSession<P> {
         ))
     }
 
+    /// Sends a (re-sendable) start command until it is acknowledged; re-sending restarts the
+    /// write session. Over the 2.4 GHz dongle an occasional command gets no reply.
+    fn send_until_ack<F>(&mut self, label: &str, packet: &[u8], mut is_ack: F) -> Result<()>
+    where
+        F: FnMut(&xinput::XInputResponse) -> bool,
+    {
+        for _ in 0..QUERY_ATTEMPTS {
+            self.send_safe(packet)?;
+            if self.await_ack(QUERY_TIMEOUT, &mut is_ack).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(Error::Transport(format!(
+            "no acknowledgement for {label} after {QUERY_ATTEMPTS} attempts"
+        )))
+    }
+
     fn send_chunk_with_retry<F>(
         &mut self,
         label: &str,
@@ -152,12 +225,16 @@ impl<P: XInputPipe> XInputSession<P> {
     where
         F: FnMut(&xinput::XInputResponse) -> bool,
     {
-        for _retry in 0..3 {
+        for retry in 0..3 {
             self.send_safe(packet)?;
             if self.await_ack(CHUNK_ACK_TIMEOUT, &mut is_ack).is_ok() {
+                if retry > 0 {
+                    trace(|| format!("{label} chunk {pkg_idx} acked after {retry} re-send(s)"));
+                }
                 return Ok(());
             }
         }
+        trace(|| format!("{label} chunk {pkg_idx} NOT acked"));
         Err(Error::Transport(format!(
             "failed writing XInput {label} chunk {pkg_idx}"
         )))
@@ -169,17 +246,14 @@ impl<P: XInputPipe> XInputSession<P> {
         if !self.v30_layout {
             return None;
         }
-        self.send_safe(&xinput::cmd_gamepad_info()).ok()?;
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Ok(Some(xinput::XInputResponse::GamePadInfo {
+        self.request(&xinput::cmd_gamepad_info(), |resp| match *resp {
+            xinput::XInputResponse::GamePadInfo {
                 active_slot_idx, ..
-            })) = self.read_packet()
-            {
-                return Some(active_slot_idx);
-            }
-        }
-        None
+            } => Some(active_slot_idx),
+            _ => None,
+        })
+        .ok()
+        .flatten()
     }
 
     /// Switches back to `prev` (from [`Self::active_slot_idx_before_transfer`]) if a transfer
@@ -195,8 +269,22 @@ impl<P: XInputPipe> XInputSession<P> {
         self.set_active_slot(prev_slot)
     }
 
+    /// Through the dongle, only write once the paired controller identified as supported.
+    fn check_known_model(&self) -> Result<()> {
+        if self.known_model {
+            Ok(())
+        } else {
+            Err(Error::Transport(format!(
+                "refusing to write: {} did not identify as a supported controller \
+                 (is it switched on and paired with the dongle?)",
+                self.info.model
+            )))
+        }
+    }
+
     /// Never write a profile in one layout to a controller using the other.
     fn check_write_layout(&self, blob: &RawFlashBlob) -> Result<()> {
+        self.check_known_model()?;
         if self.v30_layout {
             if blob.bytes.len() != V30_CONFIG_LEN {
                 return Err(Error::Protocol(format!(
@@ -212,6 +300,43 @@ impl<P: XInputPipe> XInputSession<P> {
             )));
         }
         Ok(())
+    }
+
+    /// Over the 2.4 GHz dongle: poll `GamePadInfo` until the controller answers again
+    /// (it goes quiet for several seconds while saving a slot). No-op over the cable.
+    fn wait_until_ready(&mut self) -> Result<()> {
+        if !self.via_dongle {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let deadline = started + DONGLE_READY_TIMEOUT;
+        let mut attempts = 0;
+        while Instant::now() < deadline {
+            attempts += 1;
+            self.send_safe(&xinput::cmd_gamepad_info())?;
+            let answered = Instant::now() + Duration::from_millis(1000);
+            while Instant::now() < answered {
+                if let Some(xinput::XInputResponse::GamePadInfo { .. }) = self.read_packet()? {
+                    trace(|| format!("ready after {attempts} attempt(s), {:?}", started.elapsed()));
+                    return Ok(());
+                }
+            }
+        }
+        trace(|| format!("NOT ready after {attempts} attempts"));
+        Err(Error::Transport(
+            "the controller stopped answering through the wireless dongle".into(),
+        ))
+    }
+
+    /// Reads `slot` back and compares it with what was written.
+    fn verify_slot(&mut self, slot: Slot, blob: &RawFlashBlob) -> Result<()> {
+        let back = self.read_raw_slot_inner(slot)?;
+        let led_ok = blob.led_bytes.is_none() || back.led_bytes == blob.led_bytes;
+        if back.bytes == blob.bytes && led_ok {
+            Ok(())
+        } else {
+            Err(Error::Transport(format!("{slot} read back different from what was written")))
+        }
     }
 
     /// Status byte the controller returns in `SwitchConfigAck` on success.
@@ -231,6 +356,11 @@ impl<P: XInputPipe> XInputSession<P> {
             if let Some(xinput::XInputResponse::ConfigChunk { pkg_idx, data }) =
                 self.read_packet()?
             {
+                // The controller/dongle may still repeat the last chunk of an earlier
+                // transfer; only collect once this transfer's first chunk has arrived.
+                if pkg_idx != 0 && cfg_chunks.is_empty() {
+                    continue;
+                }
                 cfg_chunks.insert(pkg_idx, data);
                 last_rx = Instant::now();
                 if cfg_chunks.len() >= full_packages {
@@ -249,6 +379,9 @@ impl<P: XInputPipe> XInputSession<P> {
         let led_deadline = Instant::now() + TRANSFER_TIMEOUT;
         while Instant::now() < led_deadline {
             if let Some(xinput::XInputResponse::LedChunk { pkg_idx, data }) = self.read_packet()? {
+                if pkg_idx != 0 && led_chunks.is_empty() {
+                    continue;
+                }
                 led_chunks.insert(pkg_idx, data);
                 if led_chunks.len() >= NEW_LED_PACKAGES {
                     break;
@@ -259,6 +392,13 @@ impl<P: XInputPipe> XInputSession<P> {
         if led_chunks.len() >= NEW_LED_PACKAGES {
             let led_bytes = reassemble_chunks(&led_chunks, NEW_LED_PACKAGES, "LED")?;
             Ok(RawFlashBlob::with_led(config_bytes, led_bytes))
+        } else if self.v30_layout {
+            // The Apex 4 always has a NewLED block; a short read is a lost packet, not a
+            // missing block (seen over the 2.4 GHz dongle). Fail so the read is retried.
+            Err(Error::Protocol(format!(
+                "incomplete LED transfer: received {} of {NEW_LED_PACKAGES} chunks",
+                led_chunks.len()
+            )))
         } else {
             Ok(RawFlashBlob::new(config_bytes))
         }
@@ -276,10 +416,12 @@ impl<P: XInputPipe> XInputSession<P> {
         };
         let pkg_count = (write_len / CHUNK_DATA_LEN) as u8;
         let slot_idx = slot.as_u8() - 1;
-        self.send_safe(&xinput::cmd_start_write_config(pkg_count, slot_idx))?;
-        self.await_ack(QUERY_TIMEOUT, |r| {
-            matches!(r, xinput::XInputResponse::StartWriteConfigAck)
-        })?;
+        trace(|| format!("start config write: {pkg_count} chunks to {slot}"));
+        self.send_until_ack(
+            "start config write",
+            &xinput::cmd_start_write_config(pkg_count, slot_idx),
+            |r| matches!(r, xinput::XInputResponse::StartWriteConfigAck),
+        )?;
 
         for (idx, slice) in blob.bytes[..write_len]
             .chunks_exact(CHUNK_DATA_LEN)
@@ -300,13 +442,12 @@ impl<P: XInputPipe> XInputSession<P> {
                 if !CONFIG_TO_LED_SETTLE.is_zero() {
                     std::thread::sleep(CONFIG_TO_LED_SETTLE);
                 }
-                self.send_safe(&xinput::cmd_start_write_led(
-                    slot_idx,
-                    NEW_LED_PACKAGES as u8,
-                ))?;
-                self.await_ack(QUERY_TIMEOUT, |r| {
-                    matches!(r, xinput::XInputResponse::StartWriteLedAck)
-                })?;
+                trace(|| "start LED write".to_string());
+                self.send_until_ack(
+                    "start LED write",
+                    &xinput::cmd_start_write_led(slot_idx, NEW_LED_PACKAGES as u8),
+                    |r| matches!(r, xinput::XInputResponse::StartWriteLedAck),
+                )?;
 
                 for (idx, slice) in led.chunks_exact(CHUNK_DATA_LEN).enumerate() {
                     let mut chunk = [0u8; CHUNK_DATA_LEN];
@@ -332,45 +473,80 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
     }
 
     fn read_raw_slot(&mut self, slot: Slot) -> Result<RawFlashBlob> {
+        // Through the dongle the layout is only known once the controller identified itself.
+        self.check_known_model()?;
         let prev = self.active_slot_idx_before_transfer();
-        let result = self.read_raw_slot_inner(slot);
+        let mut result = self.read_raw_slot_inner(slot);
+        for _ in 1..QUERY_ATTEMPTS {
+            if result.is_ok() {
+                break;
+            }
+            result = self.read_raw_slot_inner(slot);
+        }
         self.restore_active_slot(prev, slot)?;
         result
     }
 
     fn write_raw_slot(&mut self, slot: Slot, blob: &RawFlashBlob) -> Result<()> {
         self.check_write_layout(blob)?;
+        if self.via_dongle && !self.wireless_writes {
+            return Err(Error::Transport(
+                "profile writes over the wireless dongle are opt-in: the receiver occasionally \
+                 resets after a save, which can cut a following write short. Use the USB cable, \
+                 or pass --wireless (GUI: tick \"Allow profile writes over the dongle\")."
+                    .into(),
+            ));
+        }
+        // Over the dongle the controller stops answering for a few seconds after a write
+        // while it saves; commands sent in that window are lost (verified on an Apex 4).
+        self.wait_until_ready()?;
         let prev = self.active_slot_idx_before_transfer();
-        let result = self.write_raw_slot_inner(slot, blob);
+        let mut result = self.write_raw_slot_inner(slot, blob);
+        if self.via_dongle {
+            result = result
+                .and_then(|()| self.wait_until_ready())
+                .and_then(|()| self.verify_slot(slot, blob))
+                .map_err(|e| {
+                    Error::Transport(format!(
+                        "writing {slot} over the wireless dongle failed, so the slot may be \
+                         incomplete ({e}). Write it again (`apply` saved a backup first; \
+                         `vader4ctl restore <backup> --slot {}`), ideally over the USB cable.",
+                        slot.as_u8()
+                    ))
+                });
+            self.wait_until_ready()?;
+        }
         self.restore_active_slot(prev, slot)?;
         result
     }
 
+    fn allow_wireless_writes(&mut self, allow: bool) {
+        self.wireless_writes = allow;
+    }
+
     fn save_flash(&mut self) -> Result<()> {
+        trace(|| "save_flash".to_string());
         self.send_safe(&xinput::cmd_open_key_map())?;
         self.send_safe(&xinput::cmd_close_macro())?;
-        Ok(())
+        self.wait_until_ready()
     }
 
     fn set_active_slot(&mut self, slot: Slot) -> Result<()> {
         let slot_idx = slot.as_u8() - 1;
-        self.send_safe(&xinput::cmd_switch_config(slot_idx))?;
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Some(xinput::XInputResponse::SwitchConfigAck { status }) = self.read_packet()? {
-                return if status == self.switch_ok_status() {
-                    self.info.active_slot = slot;
-                    Ok(())
-                } else {
-                    Err(Error::Transport(format!(
-                        "controller rejected switching to {slot}"
-                    )))
-                };
+        let status = self.request(&xinput::cmd_switch_config(slot_idx), |resp| match *resp {
+            xinput::XInputResponse::SwitchConfigAck { status } => Some(status),
+            _ => None,
+        })?;
+        match status {
+            Some(s) if s == self.switch_ok_status() => {
+                self.info.active_slot = slot;
+                Ok(())
             }
+            Some(_) => Err(Error::Transport(format!(
+                "controller rejected switching to {slot}"
+            ))),
+            None => Err(Error::Transport(format!("timed out switching to {slot}"))),
         }
-        Err(Error::Transport(format!(
-            "timed out switching to {slot}"
-        )))
     }
 
     fn upload_screen_frames(
@@ -385,6 +561,13 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
                 "screen upload is not supported on {}",
                 self.info.model
             )));
+        }
+        if self.via_dongle {
+            // Space Station only uploads screen images over a cable; a wireless dropout
+            // mid-upload could leave a half-written image.
+            return Err(Error::Transport(
+                "screen upload needs the USB cable; it is disabled over the wireless dongle".into(),
+            ));
         }
         let plan = screen::upload_plan(frames, interval_ms)?;
         let total = plan.len();
@@ -456,47 +639,30 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         if !self.v30_layout {
             return Ok(None);
         }
-        let mut sleep = None;
-        self.send_safe(&xinput::cmd_read_sleep_settings())?;
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Some(xinput::XInputResponse::SleepSettings {
+        let sleep = self.request(&xinput::cmd_read_sleep_settings(), |resp| match *resp {
+            xinput::XInputResponse::SleepSettings {
                 sleep_timeout_min,
                 quick_switch_config,
-            }) = self.read_packet()?
-            {
-                sleep = Some((sleep_timeout_min, quick_switch_config));
-                break;
-            }
-        }
+            } => Some((sleep_timeout_min, quick_switch_config)),
+            _ => None,
+        })?;
         let Some((sleep_timeout_min, quick_switch_config)) = sleep else {
             return Err(Error::Transport(
                 "timed out reading Apex 4 sleep settings (A5 30 04)".into(),
             ));
         };
 
-        let mut status_bar = None;
-        self.send_safe(&xinput::cmd_read_screen_settings())?;
-        let deadline = Instant::now() + QUERY_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Some(xinput::XInputResponse::ScreenSettings {
+        let status_bar = self.request(&xinput::cmd_read_screen_settings(), |resp| match *resp {
+            xinput::XInputResponse::ScreenSettings {
                 status_bar_always_on,
-            }) = self.read_packet()?
-            {
-                status_bar = Some(status_bar_always_on);
-                break;
-            }
-        }
-        let Some(status_bar_always_on) = status_bar else {
-            return Err(Error::Transport(
-                "timed out reading Apex 4 screen settings (A5 30 02)".into(),
-            ));
-        };
-
+            } => Some(status_bar_always_on),
+            _ => None,
+        })?;
+        // The 2.4 GHz dongle does not relay the screen-settings query.
         Ok(Some(Apex4Settings {
             sleep_timeout_min,
             quick_switch_config,
-            status_bar_always_on,
+            status_bar_always_on: status_bar,
         }))
     }
 
@@ -520,10 +686,18 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         if current.quick_switch_config != settings.quick_switch_config {
             cmds.push(xinput::cmd_set_quick_switch(settings.quick_switch_config));
         }
-        if current.status_bar_always_on != settings.status_bar_always_on {
-            cmds.push(xinput::cmd_set_status_bar_always_on(
-                settings.status_bar_always_on,
-            ));
+        match (current.status_bar_always_on, settings.status_bar_always_on) {
+            (Some(now), Some(wanted)) if now != wanted => {
+                cmds.push(xinput::cmd_set_status_bar_always_on(wanted));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Transport(
+                    "the screen status bar setting is not available here (over the wireless \
+                     dongle it can only be changed with the USB cable)"
+                        .into(),
+                ));
+            }
+            _ => {}
         }
         if cmds.is_empty() {
             return Ok(());
@@ -535,7 +709,11 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
         let after = self.read_apex4_settings()?.ok_or_else(|| {
             Error::Transport("controller did not return Apex 4 settings".into())
         })?;
-        if after != *settings {
+        let wanted = Apex4Settings {
+            status_bar_always_on: settings.status_bar_always_on.or(after.status_bar_always_on),
+            ..*settings
+        };
+        if after != wanted {
             return Err(Error::Transport(format!(
                 "controller did not apply all settings: wanted {settings:?}, read back {after:?}"
             )));
@@ -559,6 +737,7 @@ impl<P: XInputPipe> ControllerTransport for XInputSession<P> {
     }
 
     fn write_global_settings(&mut self, settings: &GlobalSettings) -> Result<()> {
+        self.check_known_model()?;
         if self.v30_layout {
             return Err(Error::Transport(format!(
                 "global settings are not supported on {} (FuncSetConfig is unverified on this model)",
@@ -919,14 +1098,14 @@ mod tests {
             Apex4Settings {
                 sleep_timeout_min: 15,
                 quick_switch_config: false,
-                status_bar_always_on: true,
+                status_bar_always_on: Some(true),
             }
         );
 
         let wanted = Apex4Settings {
             sleep_timeout_min: 60,
             quick_switch_config: true,
-            status_bar_always_on: false,
+            status_bar_always_on: Some(false),
         };
         session.write_apex4_settings(&wanted).expect("write");
         assert_eq!(session.read_apex4_settings().expect("read"), Some(wanted));
@@ -952,8 +1131,58 @@ mod tests {
         let any = Apex4Settings {
             sleep_timeout_min: 15,
             quick_switch_config: false,
-            status_bar_always_on: true,
+            status_bar_always_on: Some(true),
         };
         assert!(session.write_apex4_settings(&any).is_err());
     }
+
+    #[test]
+    fn dongle_session_takes_model_from_gamepad_info() {
+        let mut session =
+            XInputSession::new(MockXInputPipe::apex4(), Some("Flydigi VADER3".into()));
+        let info = session.device_info().expect("info");
+        assert_eq!(info.model, "Flydigi Apex 4 (DeviceId 84, via dongle)");
+        assert_eq!(info.mode, ConnectionMode::WirelessDongle);
+
+        let blob = session.read_raw_slot(Slot::Slot1).expect("read over dongle");
+        assert!(blob.is_v30());
+        // Refused unless the user opted in.
+        assert!(session.write_raw_slot(Slot::Slot1, &blob).is_err());
+        assert!(!session.pipe.tx_log.iter().any(|p| p[1] == 37), "nothing written");
+        session.allow_wireless_writes(true);
+        session.write_raw_slot(Slot::Slot1, &blob).expect("write over dongle");
+        // Waits for the controller to answer again before and after the write.
+        let start = session.pipe.tx_log.iter().position(|p| p[1] == 37).expect("start");
+        assert_eq!(session.pipe.tx_log[start - 2][1], 16, "ready check before the write");
+
+        let frame = crate::protocol::screen::encode_frame_rgb888(&vec![0; 160 * 80 * 3])
+            .expect("frame");
+        assert!(session.upload_screen_frames(&[frame], 0, &mut |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn dongle_refuses_writes_for_unknown_controller() {
+        let mut pipe = MockXInputPipe::new();
+        pipe.device_id = 0x33; // some other Flydigi controller behind the receiver
+        let mut session = XInputSession::new(pipe, Some("Flydigi VADER3".into()));
+        assert_eq!(
+            session.device_info().expect("info").model,
+            "Flydigi Controller (DeviceId 51, via dongle)"
+        );
+        let blob = RawFlashBlob::new(vec![0u8; V31_CONFIG_READ_LEN]);
+        assert!(session.write_raw_slot(Slot::Slot1, &blob).is_err());
+        assert!(!session.pipe.tx_log.iter().any(|p| p[1] == 37), "nothing written");
+    }
+
+    #[test]
+    fn slot_read_ignores_stale_chunks_from_an_earlier_transfer() {
+        let mut session = XInputSession::new(MockXInputPipe::apex4(), Some("Flydigi VADER3".into()));
+        let clean = session.read_raw_slot(Slot::Slot2).expect("clean read");
+        // A repeated last chunk (index 78) from a previous transfer is still queued.
+        session.pipe.push_resp(34, &[78, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE]);
+        session.pipe.push_resp(39, &[49, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE]);
+        let again = session.read_raw_slot(Slot::Slot2).expect("read with stale chunk queued");
+        assert_eq!(again, clean);
+    }
 }
+

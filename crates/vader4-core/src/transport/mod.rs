@@ -17,6 +17,10 @@ pub trait ControllerTransport {
     fn save_flash(&mut self) -> Result<()>;
     fn set_active_slot(&mut self, slot: Slot) -> Result<()>;
 
+    /// Opt in to profile writes through the 2.4 GHz dongle (refused by default: the receiver
+    /// occasionally resets after a save, which can cut a following write short).
+    fn allow_wireless_writes(&mut self, _allow: bool) {}
+
     fn read_global_settings(&mut self) -> Result<Option<GlobalSettings>> {
         Ok(None)
     }

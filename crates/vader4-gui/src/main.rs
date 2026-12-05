@@ -96,6 +96,8 @@ struct Vader4App {
     global_settings: Option<GlobalSettings>,
     apex_settings: Option<Apex4Settings>,
     cached_base: Option<RawFlashBlob>,
+    /// Opt-in for profile writes through the 2.4 GHz dongle.
+    allow_wireless_writes: bool,
 }
 
 impl Default for Vader4App {
@@ -112,6 +114,7 @@ impl Default for Vader4App {
             is_mock: false,
             global_settings: None,
             apex_settings: None,
+            allow_wireless_writes: false,
             cached_base: None,
         };
         app.connect_usb_or_mock();
@@ -243,6 +246,7 @@ impl Vader4App {
             }
         };
 
+        transport.allow_wireless_writes(self.allow_wireless_writes);
         if let Err(e) = transport.write_raw_slot(self.target_slot, &encoded) {
             self.status = format!("Write failed: {e}");
             eprintln!("[vader4-gui] {}", self.status);
@@ -329,6 +333,16 @@ impl eframe::App for Vader4App {
                 }
                 if ui.button("Apply to Slot").clicked() {
                     self.apply_profile_to_controller();
+                }
+                if self.connection_label.contains("dongle") {
+                    ui.checkbox(
+                        &mut self.allow_wireless_writes,
+                        "Allow profile writes over the dongle",
+                    )
+                    .on_hover_text(
+                        "Experimental: the receiver occasionally resets after a save. \
+                         Each write is read back and verified; the USB cable is safer.",
+                    );
                 }
                 if ui.button("Switch Active").clicked() {
                     self.switch_active_slot(self.target_slot);
@@ -534,10 +548,14 @@ impl Vader4App {
             &mut settings.quick_switch_config,
             "Quick-switch profiles with a button combo",
         );
-        ui.checkbox(
-            &mut settings.status_bar_always_on,
-            "Screen status bar always on",
-        );
+        match settings.status_bar_always_on.as_mut() {
+            Some(on) => {
+                ui.checkbox(on, "Screen status bar always on");
+            }
+            None => {
+                ui.label("Screen status bar: only available over the USB cable");
+            }
+        }
 
         let mut read_clicked = false;
         let mut write_clicked = false;

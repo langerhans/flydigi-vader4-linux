@@ -10,6 +10,10 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{seria
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="FLYDIGI_VADER4", MODE="0660", GROUP="input", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="FLYDIGI_VADER4", MODE="0660", GROUP="input", TAG+="uaccess"
 
+# Any Flydigi device in XInput mode, incl. the 2.4 GHz dongle (serial "Flydigi VADER3")
+SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{manufacturer}=="Flydigi", MODE="0660", GROUP="input", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{manufacturer}=="Flydigi", MODE="0660", GROUP="input", TAG+="uaccess"
+
 # Wired XInput mode, Flydigi Apex 4 (VID 0x045e, PID 0x028e, USB serial "Flydigi APEX 4")
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="Flydigi APEX 4", MODE="0660", GROUP="input", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{idVendor}=="045e", ATTRS{idProduct}=="028e", ATTRS{serial}=="Flydigi APEX 4", MODE="0660", GROUP="input", TAG+="uaccess"

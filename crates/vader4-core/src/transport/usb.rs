@@ -153,6 +153,14 @@ impl ControllerTransport for WiredUsbTransport {
         }
     }
 
+    fn allow_wireless_writes(&mut self, allow: bool) {
+        match &mut self.backend {
+            WiredUsbBackend::DInput(t) => t.allow_wireless_writes(allow),
+            #[cfg(target_os = "linux")]
+            WiredUsbBackend::XInput(t) => t.allow_wireless_writes(allow),
+        }
+    }
+
     fn upload_screen_frames(
         &mut self,
         frames: &[Vec<u8>],

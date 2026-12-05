@@ -98,15 +98,23 @@ pub fn is_apex4_xinput_serial(serial: &str) -> bool {
     normalize_serial(serial) == "flydigiapex4"
 }
 
-/// Returns `true` if a wired XInput USB serial belongs to a supported Flydigi controller.
+/// Returns `true` for Flydigi's 2.4 GHz receiver (`"Flydigi VADER3"` on `045E:028E`). It relays
+/// the wired XInput protocol to whichever controller is paired; the model comes from
+/// `GamePadInfo`, never from this serial.
+pub fn is_dongle_xinput_serial(serial: &str) -> bool {
+    normalize_serial(serial) == "flydigivader3"
+}
+
+/// Returns `true` if an XInput USB serial belongs to a supported Flydigi controller or receiver.
 pub fn is_supported_xinput_serial(serial: &str) -> bool {
-    is_vader4_xinput_serial(serial) || is_apex4_xinput_serial(serial)
+    is_vader4_xinput_serial(serial) || is_apex4_xinput_serial(serial) || is_dongle_xinput_serial(serial)
 }
 
 /// Human-readable model name inferred from a wired XInput USB serial string.
 pub fn model_name_from_serial(serial: Option<&str>) -> &'static str {
     match serial {
         Some(s) if is_apex4_xinput_serial(s) => "Flydigi Apex 4",
+        Some(s) if is_dongle_xinput_serial(s) => "Flydigi controller (via dongle)",
         _ => "Flydigi Vader 4 Pro",
     }
 }
@@ -190,8 +198,9 @@ pub struct Apex4Settings {
     pub sleep_timeout_min: u8,
     /// Switch onboard profiles with a button combo on the controller.
     pub quick_switch_config: bool,
-    /// Keep the screen's status bar always visible.
-    pub status_bar_always_on: bool,
+    /// Keep the screen's status bar always visible. `None` when it cannot be read (the
+    /// 2.4 GHz dongle does not relay the screen-settings query).
+    pub status_bar_always_on: Option<bool>,
 }
 
 impl Apex4Settings {
@@ -287,5 +296,8 @@ mod tests {
         assert!(is_supported_xinput_serial("Flydigi APEX 4"));
         assert!(is_supported_xinput_serial("Flydigi VADER4"));
         assert!(!is_supported_xinput_serial("Flydigi Other"));
+        assert!(is_supported_xinput_serial("Flydigi VADER3"), "2.4 GHz dongle");
+        assert!(super::is_dongle_xinput_serial("Flydigi VADER3"));
+        assert!(!super::is_dongle_xinput_serial("Flydigi APEX 4"));
     }
 }

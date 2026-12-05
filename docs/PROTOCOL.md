@@ -413,3 +413,24 @@ From `UploadPicCommandK2Factory` and the `UploadPic2K2*CommandXInput` classes; i
   match by command and offset.
 - The uploaded image is shown in wireless (dongle) mode; over wired XInput on Linux the screen
   stays on its "XInput connecting" page.
+
+### 7.2 Apex 4 Through the 2.4 GHz Dongle (verified on hardware)
+
+- The receiver enumerates as `045E:028E`, manufacturer `Flydigi`, product/serial **`Flydigi VADER3`**,
+  4 vendor interfaces; interface 0 has the same `0x81` IN / `0x05` OUT endpoints as wired XInput.
+- It relays the classic `A5` protocol to the paired controller. `GamePadInfo` reports the
+  controller (DeviceId 84, same unique ID and firmware) with connection byte `[25] = 0`
+  (wired = `1`). The model must come from `GamePadInfo`, never from the receiver's serial.
+- `A5 11` returns the receiver's own version (`a5 11 04 15 …`).
+- Works: `GamePadInfo`, slot/LED reads (≈0.25 s per slot, occasional lost packets → retry, and
+  ignore a repeated last chunk of the previous transfer), `A5 30 04` sleep/quick-switch read and
+  writes, slot switching, live force-trigger effects.
+- Not relayed: `A5 30 02` (screen settings) gets no reply.
+- **Profile writes:** chunk acks arrive in ~6 ms (the final chunk included), but after a slot is
+  written the controller stops answering for several seconds while it saves. Commands sent in that
+  window are lost, which earlier looked like failed final chunks. `vader4-core` waits until
+  `GamePadInfo` is answered again before and after each wireless write, then reads the slot back
+  to verify. Separately, the receiver occasionally re-enumerates on USB a few seconds after a save
+  (seen 3× in ~15 writes); if that cuts a following write short, the slot stays incomplete until it
+  is written again. Wireless profile writes are therefore opt-in (`--wireless`). Screen uploads
+  stay cable-only (Space Station does the same). Set `VADER4_TRACE=1` to log write timing.

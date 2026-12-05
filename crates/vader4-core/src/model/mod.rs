@@ -71,6 +71,8 @@ impl fmt::Display for Slot {
 pub enum ConnectionMode {
     WiredXInput,
     WiredDInput,
+    /// Through Flydigi's 2.4 GHz receiver, which relays the wired XInput protocol.
+    WirelessDongle,
 }
 
 impl fmt::Display for ConnectionMode {
@@ -78,6 +80,7 @@ impl fmt::Display for ConnectionMode {
         match self {
             Self::WiredXInput => f.write_str("Wired XInput"),
             Self::WiredDInput => f.write_str("Wired DInput"),
+            Self::WirelessDongle => f.write_str("Wireless (2.4 GHz dongle)"),
         }
     }
 }

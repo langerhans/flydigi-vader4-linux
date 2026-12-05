@@ -22,6 +22,10 @@ use vader4_core::{Error, Result, Slot};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Allow profile writes (apply, map, restore) through the 2.4 GHz wireless dongle.
+    /// Each write is verified by reading it back; the cable is the safer choice.
+    #[arg(long, global = true)]
+    wireless: bool,
 }
 
 #[derive(Subcommand)]
@@ -280,6 +284,12 @@ impl From<EffectArg> for LiveTriggerEffect {
     }
 }
 
+fn open_transport(wireless: bool) -> Result<WiredUsbTransport> {
+    let mut transport = WiredUsbTransport::open()?;
+    transport.allow_wireless_writes(wireless);
+    Ok(transport)
+}
+
 fn parse_slot(s: &str) -> std::result::Result<Slot, String> {
     let n: u8 = s
         .parse()
@@ -299,9 +309,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let wireless = cli.wireless;
     match cli.command {
         Commands::Info => {
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             let info = transport.device_info()?;
             println!("Model:    {}", info.model);
             println!("Firmware: {}", info.firmware_version);
@@ -357,7 +368,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Dump { slot, output, raw } => {
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             let blob = transport.read_raw_slot(slot)?;
             if let Some(raw_path) = raw {
                 let archive = blob.to_archive_bytes();
@@ -395,7 +406,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             let existing = transport.read_raw_slot(slot)?;
             fs::create_dir_all(&backup_dir)?;
             let backup_file = backup_dir.join(format!("slot-{}.bin", slot.as_u8()));
@@ -409,7 +420,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Map { slot, mappings } => {
             let parsed = parse_quick_mappings(&mappings)?;
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             let raw = transport.read_raw_slot(slot)?;
             let mut profile = Vader4Codec.decode_profile(&raw)?;
             for (physical, action) in parsed {
@@ -435,14 +446,14 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Slot { slot } => {
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             transport.set_active_slot(slot)?;
             println!("Switched active onboard profile to {slot}");
             Ok(())
         }
         Commands::Backup { dir } => {
             fs::create_dir_all(&dir)?;
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             for idx in 1..=4 {
                 let slot = Slot::try_from(idx).map_err(Error::Validation)?;
                 let blob = transport.read_raw_slot(slot)?;
@@ -455,7 +466,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Restore { bin, slot } => {
             let bytes = fs::read(&bin)?;
             let blob = RawFlashBlob::from_archive_bytes(&bytes)?;
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             transport.write_raw_slot(slot, &blob)?;
             transport.save_flash()?;
             println!("Restored {} to {slot}", bin.display());
@@ -508,7 +519,7 @@ fn run(cli: Cli) -> Result<()> {
             if dry_run {
                 return Ok(());
             }
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             let mut last_pct = usize::MAX;
             transport.upload_screen_frames(&prepared.frames, prepared.interval_ms, &mut |done, total| {
                 let pct = done * 100 / total;
@@ -522,7 +533,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Trigger { action } => {
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             let (sides, effect): (&[TriggerSide], EffectArg) = match action {
                 TriggerAction::Left { effect } => (&[TriggerSide::Left], effect),
                 TriggerAction::Right { effect } => (&[TriggerSide::Right], effect),
@@ -557,7 +568,7 @@ fn run(cli: Cli) -> Result<()> {
             auto_correct,
             rebounce,
         } => {
-            let mut transport = WiredUsbTransport::open()?;
+            let mut transport = open_transport(wireless)?;
             if let Some(mut apex) = transport.read_apex4_settings()? {
                 let vader_only = [
                     ("--polling-rate", polling_rate.is_some()),
@@ -580,7 +591,7 @@ fn run(cli: Cli) -> Result<()> {
                     apex.quick_switch_config = v;
                 }
                 if let Some(v) = status_bar {
-                    apex.status_bar_always_on = v;
+                    apex.status_bar_always_on = Some(v);
                 }
                 if apex != before {
                     transport.write_apex4_settings(&apex)?;
@@ -590,9 +601,13 @@ fn run(cli: Cli) -> Result<()> {
                     0 => "never".to_string(),
                     m => format!("{m} min"),
                 };
+                let status_bar = match apex.status_bar_always_on {
+                    Some(v) => v.to_string(),
+                    None => "n/a (needs the USB cable)".to_string(),
+                };
                 println!(
-                    "Sleep: {sleep_text} | Quick-switch profiles: {} | Status bar always on: {}",
-                    apex.quick_switch_config, apex.status_bar_always_on
+                    "Sleep: {sleep_text} | Quick-switch profiles: {} | Status bar always on: {status_bar}",
+                    apex.quick_switch_config
                 );
                 return Ok(());
             }
